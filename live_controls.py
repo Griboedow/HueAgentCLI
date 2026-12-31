@@ -17,6 +17,10 @@ FILE="hue-live-control.json"
 LOCK="hue-live-control.lock"
 VERSION=1
 MAX_BRIGHTNESS=30.0
+BELL_MAX_BRIGHTNESS=40.0
+
+def brightness_limit(marker):
+    return BELL_MAX_BRIGHTNESS if marker.get('preset') == 'bell' else MAX_BRIGHTNESS
 
 
 class ControlError(hue.HueError): pass
@@ -56,12 +60,12 @@ def defaults(nominal,fade):
     return Settings(smoothness=fade/(nominal*1000))
 
 
-def load(base,token,default):
+def load(base,token,default,*,max_brightness=MAX_BRIGHTNESS):
     item=sig.marker(base,FILE)
     if item.get("token")!=token:return default
     try:
         b=item.get("brightness")
-        if b is not None:b=number(b,1,MAX_BRIGHTNESS,"Brightness")
+        if b is not None:b=number(b,1,max_brightness,"Brightness")
         tempo=number(item.get("tempo"),.5,1.5,"Tempo")
         smoothness=number(item.get("smoothness"),.55,.90,"Smoothness")
         revision=item.get("revision")
@@ -99,20 +103,20 @@ def live_session(base):
         return None
     if marker.get("control_version")!=VERSION:return marker,None,None
     try:
-        nominal=number(marker.get("nominal_beat"),.7,4,"Nominal beat")
+        nominal=number(marker.get("nominal_beat"),.6 if marker.get("preset")=="bell" else .7,4,"Nominal beat")
         fade=number(marker.get("nominal_fade_ms"),350,3000,"Nominal fade")
     except ControlError:return marker,None,None
     return marker,nominal,defaults(nominal,fade)
 
 
-def update_settings(current,default,*,brightness=None,tempo=None,smoothness=None,fade_ms=None,reset=False):
+def update_settings(current,default,*,brightness=None,tempo=None,smoothness=None,fade_ms=None,reset=False,max_brightness=MAX_BRIGHTNESS):
     if not reset and brightness is None and tempo is None and smoothness is None and fade_ms is None:
         raise ControlError("Provide brightness, tempo, smoothness, fade or reset.")
     if reset and any(x is not None for x in (brightness,tempo,smoothness,fade_ms)):
         raise ControlError("Use reset alone.")
     if smoothness is not None and fade_ms is not None:
         raise ControlError("Choose smoothness ratio or absolute fade, not both.")
-    if brightness is not None:brightness=number(brightness,1,MAX_BRIGHTNESS,"Brightness")
+    if brightness is not None:brightness=number(brightness,1,max_brightness,"Brightness")
     if tempo is not None:tempo=number(tempo,.5,1.5,"Tempo")
     if smoothness is not None:smoothness=number(smoothness,.55,.90,"Smoothness")
     if fade_ms is not None:fade_ms=number(fade_ms,400,2500,"Fade milliseconds")
@@ -129,15 +133,18 @@ def save_settings(base,token,new):
                                "fade_ms_override":new.fade_ms_override})
 
 
-def adjust(base,**changes):
+def adjust(base,*,required_preset=None,**changes):
     with edit_lock(base):
         live=live_session(base)
         if not live:raise ControlError("No active melody to adjust.")
         marker,nominal,default=live
+        if required_preset is not None and marker.get("preset")!=required_preset:
+            raise ControlError("The requested effect is not the active melody.")
         if default is None:raise ControlError("This running melody predates live adjustment support; restart once to upgrade.")
         token=marker["token"]
-        current=load(base,token,default)
-        new=update_settings(current,default,**changes)
+        limit=brightness_limit(marker)
+        current=load(base,token,default,max_brightness=limit)
+        new=update_settings(current,default,max_brightness=limit,**changes)
         if sig.marker(base,sig.AMBIENT_SESSION).get("token")!=token:
             raise ControlError("The melody ended or changed; no new adjustment applied.")
         save_settings(base,token,new)
@@ -149,7 +156,7 @@ def status(base,status_file):
     if not live:return {"status":"inactive","supports_live_adjustment":False}
     marker,nominal,default=live
     if default is None:return {"status":"playing","preset":marker.get("preset"),"supports_live_adjustment":False}
-    requested=load(base,marker["token"],default)
+    requested=load(base,marker["token"],default,max_brightness=brightness_limit(marker))
     last=sig.marker(base,status_file)
     applied=last.get("applied_controls") if last.get("token")==marker["token"] else None
     return {"status":"playing","preset":marker.get("preset"),"supports_live_adjustment":True,

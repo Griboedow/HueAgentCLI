@@ -83,6 +83,59 @@ class BellTests(unittest.TestCase):
         self.assertFalse((self.base/bell.BELL_STOP).exists())
         self.assertFalse((self.base/sig.AMBIENT_SESSION).exists())
 
+    def test_live_brightness_change_no_white_restore_between_notes(self):
+        now=sig.utc_now()
+        sig.atomic_json(self.base/'print-signal-private.json',{'light_ids':IDS,'allow_off_cue':True})
+        sig.atomic_json(self.base/'print-signal-status.json',{'mode':'active','state':'FINISH','armed':False,'checked_at':now.isoformat()})
+        # Kitchen lights were already on, warm white before the animation.
+        for rid in IDS:
+            self.fake.items[rid]['on']['on']=True
+            self.fake.items[rid]['dimming']['brightness']=60
+        original={rid:sig.snapshot(self.fake.get(rid)) for rid in self.fake.items}
+        marks={}
+        def sleep(s):
+            self.clock.tick(s)
+            status=bell.run(base=self.base,status=True)
+            applied=status.get('applied') or {}
+            if not marks and applied.get('revision')==1:
+                self.assertEqual(applied['brightness'],22.5)
+                marks['token']=sig.marker(self.base,bell.BELL_SESSION)['token']
+                marks['index']=len(self.fake.writes)
+                req=bell.run(base=self.base,adjust=True,brightness=40)
+                self.assertEqual(req['requested']['brightness'],40)
+                self.assertEqual(req['requested']['revision'],2)
+                self.assertEqual(len(self.fake.writes),marks['index']) # no direct Hue writes
+            if marks and 'stop_at' not in marks and applied.get('revision')==2:
+                self.assertEqual(applied['brightness'],40)
+                self.assertEqual(sig.marker(self.base,bell.BELL_SESSION)['token'],marks['token'])
+                self.assertGreater(len(self.fake.writes),marks['index'])
+                self.assertTrue(any(p['dimming']['brightness']==40 for _,p in self.fake.writes[marks['index']:]))
+                marks['stop_at']=len(self.fake.writes)
+                bell.run(base=self.base,stop=True,now=lambda:now)
+        r=bell.run(True,base=self.base,lights=self.fake,now=lambda:now,loop_minutes=2,clock=self.clock,sleep=sleep,brightness=22.5)
+        self.assertEqual(r['status'],'stopped')
+        self.assertIn('stop_at',marks)
+        self.assertTrue(all('color' in p and 'color_temperature' not in p and p['on']['on'] for _,p in self.fake.writes[:marks['stop_at']]))
+        self.assertEqual({rid:sig.snapshot(self.fake.get(rid)) for rid in self.fake.items},original)
+        self.assertEqual(sig.load_json(self.base/sig.HOLIDAY_JOURNAL,None),[])
+        self.assertFalse((self.base/bell.controls.FILE).exists())
+
+    def test_adjustment_scope_and_brightness_limits(self):
+        now=sig.utc_now().timestamp()
+        marker={'token':'current','expiry':now+60,'preset':'bell','control_version':1,
+                'nominal_beat':bell.NOMINAL_BEAT,'nominal_fade_ms':bell.FADE_MS}
+        sig.atomic_json(self.base/sig.AMBIENT_SESSION,marker)
+        with self.assertRaises(bell.controls.ControlError):bell.run(base=self.base,adjust=True,brightness=41)
+        self.assertEqual(bell.run(base=self.base,adjust=True,brightness=40)['requested']['brightness'],40)
+        # Shared control interface sees same token and revision, but must not
+        # carry an explicit Bell brightness into the next ambient session.
+        self.assertEqual(bell.ambient.run(bell.ambient.parser().parse_args(['--status']),base=self.base)['requested']['brightness'],40)
+        sig.atomic_json(self.base/sig.AMBIENT_SESSION,{**marker,'token':'next','preset':'ambient','nominal_beat':1.10,'nominal_fade_ms':780})
+        with self.assertRaises(bell.controls.ControlError):bell.run(base=self.base,adjust=True,brightness=20)
+        with self.assertRaises(bell.controls.ControlError):bell.controls.adjust(self.base,brightness=40)
+        self.assertEqual(bell.controls.status(self.base,bell.ambient.STATUS)['requested']['brightness'],15)
+        self.assertEqual(self.fake.writes,[])
+
     def test_pending_holiday_and_invalid_duration_refuse(self):
         sig.atomic_json(self.base/'print-signal-private.json',{'light_ids':IDS,'allow_off_cue':True})
         sig.atomic_json(self.base/sig.HOLIDAY_JOURNAL,[{'unrelated':True}])

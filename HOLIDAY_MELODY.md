@@ -9,7 +9,7 @@ printer configuration or scheduled launch is involved.
 python holiday_melody.py --light A --light B --light C --light D --light E --light F --light G
 ```
 
-Replace A–G locally. The default **dry run** reads Hue and prints only a plan:
+Replace Aâ€“G locally. The default **dry run** reads Hue and prints only a plan:
 brightness by position (`null` means off and skipped), timing and no identifiers.
 Append `--apply` to loop for **20 minutes**, or `--apply --minutes 8` for a
 shorter ambient run (positive, at most 60 minutes). For a distinct one-shot
@@ -45,12 +45,12 @@ python holiday_melody.py --adjust --fade-ms 1014
 python holiday_melody.py --adjust --reset
 ```
 
-The brightness value is an explicit ceiling (1–30%). An explicit live setting
+The brightness value is an explicit ceiling (1â€“30%). An explicit live setting
 may raise an initially dimmer lamp, but never changes the printer cue's 15%
 limit. Without an explicit adjustment each melody preserves the normal 15%
-ceiling and initially dimmer levels. Tempo is a multiplier (0.5–1.5); smoothness
-is the fraction of a beat spent fading (0.55–0.90). A fade is bounded below
-and leaves a settling margin. An explicit `--fade-ms` (400–2500 ms) stretches the beat minimally when needed;
+ceiling and initially dimmer levels. Tempo is a multiplier (0.5â€“1.5); smoothness
+is the fraction of a beat spent fading (0.55â€“0.90). A fade is bounded below
+and leaves a settling margin. An explicit `--fade-ms` (400â€“2500 ms) stretches the beat minimally when needed;
 a subsequent `--smoothness` returns to proportional fading. The same tuning
 flags can be supplied with an explicit `--apply` command to start a new
 melody with those settings from its first beat. Existing brightness, tempo and smoothness
@@ -62,7 +62,7 @@ and only records an atomic request for that unique active session. The
 playing process reads a revision at the next settled beat. `--status` shows
 both requested and actually applied settings; old processes report that
 live adjustment is unsupported until restarted once. No values are inherited
-by the next session. No changing printer, room or other effect settings.
+by the next session. The Bell retains its variable note durations and uses the nominal short-note duration for the displayed timing. No changing printer, room or other effect settings.
 
 **Stop:** press Ctrl-C or run `python holiday_melody.py --stop` separately.
 This command only touches the melody marker, not the bridge or watcher. An
