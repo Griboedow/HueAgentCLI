@@ -9,6 +9,7 @@ import argparse
 import base64
 from contextlib import contextmanager
 import errno
+import uuid
 import colorsys
 import datetime as dt
 import json
@@ -33,6 +34,12 @@ STEP_SEC = 0.6
 QUIET_GUARD_SEC = 30
 PRINT_JOURNAL = "print-signal-restore.json"
 HOLIDAY_JOURNAL = "holiday-melody-restore.json"
+AMBIENT_SESSION = "holiday-ambient-session.json"
+PRIORITY_REQUEST = "holiday-priority-request.json"
+PRIORITY_YIELD = "holiday-priority-yield.json"
+PRIORITY_RECOVERY = "holiday-priority-recovery.json"
+PRIORITY_RESULT = "holiday-priority-result.json"
+PRIORITY_WAIT = 10.0
 
 
 def private_dir():
@@ -85,6 +92,27 @@ def holiday_pending(directory):
         return load_json(directory / HOLIDAY_JOURNAL, []) != []
     except (ValueError, OSError):
         return True
+
+
+def marker(directory, filename):
+    try:
+        value=load_json(directory/filename,{})
+        return value if isinstance(value,dict) else {}
+    except (ValueError,OSError):
+        return {}
+
+
+def marker_remove(directory, filename, token):
+    path=directory/filename
+    if marker(directory,filename).get("token")==token:
+        path.unlink(missing_ok=True)
+
+
+def active_ambient(directory, now):
+    state=marker(directory,AMBIENT_SESSION)
+    token=state.get("token")
+    expiry=state.get("expiry",0)
+    return token if isinstance(token,str) and isinstance(expiry,(int,float)) and now.timestamp()<expiry else None
 
 
 def utc_now():
@@ -390,9 +418,12 @@ def cached_off_level(cache,rid,now):
 def recover(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=None):
     """Watcher startup, heartbeat, disconnect and shutdown all use this gate."""
     with effect_lock(journal.parent) as acquired:
-        if not acquired or holiday_pending(journal.parent):
+        if not acquired or (holiday_pending(journal.parent) and not marker(journal.parent,PRIORITY_RECOVERY)):
             return len(load_json(journal, []))
-        return recover_locked(lights, journal, allowed_ids, sleeper=sleeper, outcome=outcome)
+        remaining=recover_locked(lights, journal, allowed_ids, sleeper=sleeper, outcome=outcome)
+        if not remaining:
+            (journal.parent/PRIORITY_RECOVERY).unlink(missing_ok=True)
+        return remaining
 
 
 def _owned(actual, entry):
@@ -404,7 +435,7 @@ def _owned(actual, entry):
 
 
 def recover_locked(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=None,
-                   settle_sec=STEP_SEC):
+                   settle_sec=STEP_SEC, settle_read=None, verified_states=None):
     """Conditional restore. Caller must hold effect_lock through verification."""
     entries=load_json(journal,[])
     if not isinstance(entries,list):
@@ -434,6 +465,8 @@ def recover_locked(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, ou
                 owned=True
             if actual==entry["before"] or (off_unknown and visible_off_matches(actual,entry["before"])):
                 result["hidden_level_unverified" if off_unknown else "verified"]+=1
+                if verified_states is not None and not off_unknown:
+                    verified_states[rid]={"before":entry["before"],"after":actual}
             elif owned:
                 restore=entry.get("restore_payload",entry["before"])
                 # If an off-light cache contains a brighter remembered level,
@@ -445,7 +478,7 @@ def recover_locked(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, ou
                     atomic_json(journal,pending+entries[i:])
                     lights.set(rid,{"on":{"on":False}})
                     sleeper(settle_sec)
-                    actual=snapshot(lights.get(rid))
+                    actual=settle_read(lights,rid,entry["off_intermediate"],sleeper) if settle_read else snapshot(lights.get(rid))
                     if not visible_off_matches(actual,entry["off_intermediate"]):
                         if _owned(actual,entry):
                             pending.append(entry)
@@ -455,10 +488,12 @@ def recover_locked(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, ou
                         continue
                 lights.set(rid,restore)
                 sleeper(settle_sec)
-                restored=snapshot(lights.get(rid))
+                restored=settle_read(lights,rid,entry["before"],sleeper) if settle_read else snapshot(lights.get(rid))
                 # Readback must confirm on/off, dimming and active color mode.
                 if matches(restored,entry["before"]) or (off_unknown and visible_off_matches(restored,entry["before"])):
                     result["hidden_level_unverified" if off_unknown else "verified"]+=1
+                    if verified_states is not None and not off_unknown:
+                        verified_states[rid]={"before":entry["before"],"after":restored}
                 elif (_owned(restored,entry)
                       or (entry.get("off_intermediate") and visible_off_matches(restored,entry["off_intermediate"]))):
                     pending.append(entry)
@@ -477,18 +512,52 @@ def recover_locked(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, ou
 
 def signal(lights, ids, completion: Completion, journal: Path,
            *, clock=utc_now, sleeper=time.sleep, allow=permitted, allow_off=False, level_cache=None):
-    # The watcher has already committed the job hash. Never wait or queue it.
-    with effect_lock(journal.parent) as acquired:
-        if not acquired or holiday_pending(journal.parent):
-            return "suppressed_busy"
-        return _signal_locked(lights, ids, completion, journal, clock, sleeper, allow,
-                              allow_off, level_cache)
-
-
-def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allow_off, level_cache):
-    # No late replay: actual FINISH must have been observed moments ago.
+    # The watcher has already committed the job hash. No durable replay.
+    base=journal.parent
     now=clock()
     if (now-completion.observed_at).total_seconds()>5 or not allow(now,guard=QUIET_GUARD_SEC):
+        return "suppressed"
+    with effect_lock(base) as acquired:
+        if acquired and not holiday_pending(base):
+            return _signal_locked(lights,ids,completion,journal,clock,sleeper,allow,allow_off,level_cache)
+    session=active_ambient(base,now)
+    if not session:
+        return "suppressed_busy"
+    # A live request only. Ambient must acknowledge from an actual settled
+    # frame and release its OS lock. A crashed/stale session cannot grant access.
+    token=uuid.uuid4().hex
+    request={"token":token,"session":session,"deadline":now.timestamp()+PRIORITY_WAIT}
+    atomic_json(base/PRIORITY_REQUEST,request)
+    try:
+        for _ in range(50):
+            if clock().timestamp()>request["deadline"] or not allow(clock(),guard=QUIET_GUARD_SEC):
+                break
+            if marker(base,PRIORITY_YIELD)==request and active_ambient(base,clock())==session:
+                with effect_lock(base) as acquired:
+                    if acquired and marker(base,PRIORITY_YIELD)==request and marker(base,PRIORITY_REQUEST)==request:
+                        # A pending printer journal may recover only while the
+                        # holiday is suspended; retained if transfer fails.
+                        atomic_json(base/PRIORITY_RECOVERY,{"token":token})
+                        receipt={}
+                        try:
+                            return _signal_locked(lights,ids,completion,journal,clock,sleeper,allow,allow_off,
+                                                  level_cache,start_age=PRIORITY_WAIT+2,total_age=PRIORITY_WAIT+12,
+                                                  handoff_receipt=receipt)
+                        finally:
+                            if load_json(journal,[])==[]:
+                                atomic_json(base/PRIORITY_RESULT,{"token":token,"states":receipt})
+                                marker_remove(base,PRIORITY_RECOVERY,token)
+            sleeper(.2)
+        return "suppressed_busy"
+    finally:
+        marker_remove(base,PRIORITY_REQUEST,token)
+
+
+def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allow_off, level_cache,
+                   *, start_age=5,total_age=12,handoff_receipt=None):
+    # No late replay: actual FINISH must have been observed moments ago.
+    now=clock()
+    if (now-completion.observed_at).total_seconds()>start_age or not allow(now,guard=QUIET_GUARD_SEC):
         return "suppressed"
     if recover_locked(lights,journal,ids,sleeper=sleeper):
         return "unrestored_previous"
@@ -511,14 +580,14 @@ def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allo
         for index in range(count):
             rid,before=originals[index%len(originals)]
             elapsed=(clock()-completion.observed_at).total_seconds()
-            if (not entries and elapsed>5) or elapsed>12 or not allow(clock(),guard=QUIET_GUARD_SEC-8):
+            if (not entries and elapsed>start_age) or elapsed>total_age or not allow(clock(),guard=QUIET_GUARD_SEC-8):
                 break
             resource=lights.get(rid)
             actual=snapshot(resource)
             entry=by_id.get(rid)
             if entry is None:
                 if index>=len(originals) or actual!=before: continue
-                if not entries and (clock()-completion.observed_at).total_seconds()>5: break
+                if not entries and (clock()-completion.observed_at).total_seconds()>start_age: break
                 desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off)
                 entry={"id":rid,"before":before,"expected":desired}
                 if unknown_off_level(before):
@@ -546,7 +615,7 @@ def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allo
         sleeper(0.65)
     finally:
         outcome={}
-        remaining=recover_locked(lights,journal,ids,sleeper=sleeper,outcome=outcome)
+        remaining=recover_locked(lights,journal,ids,sleeper=sleeper,outcome=outcome,verified_states=handoff_receipt)
     if remaining:
         return "restore_pending"
     if outcome["unverified"]:

@@ -5,6 +5,8 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
+import threading
+import time
 from unittest.mock import patch
 
 import holiday_melody as melody
@@ -99,9 +101,14 @@ class MelodyTests(unittest.TestCase):
                 self.assertLess(math.dist(xy, melody.palette(t + melody.FRAME, i)), .10)
                 self.assertTrue(0 < xy[0] < 1 and 0 < xy[1] < 1 and sum(xy) < 1)
                 self.assertGreater(math.dist(xy,(.3127,.3290)),.07)
-        for k in range(len(melody.PALETTE)):
-            t = k * melody.PERIOD / len(melody.PALETTE)
-            self.assertLess(math.dist(melody.palette(t-.01), melody.palette(t+.01)), 1e-8)
+        for i in range(7):
+            cycle=melody.ambient._COOL if i%2 else melody.ambient._WARM
+            delay=(6-i)*melody.ambient._BEAT if i%2 else i*melody.ambient._BEAT
+            for t in (delay,delay+cycle/2):
+                self.assertLess(math.dist(melody.palette(t-.01,i),melody.palette(t+.01,i)),1e-8)
+        for t in range(0,int(melody.PERIOD),5):
+            values=[melody.palette(t,i) for i in range(7)]
+            self.assertGreater(min(math.dist(a,b) for i,a in enumerate(values) for b in values[i+1:]),.04)
 
     def test_welcome_distinct_and_bounded(self):
         plan = self.call("--preset", "welcome")
@@ -115,6 +122,75 @@ class MelodyTests(unittest.TestCase):
         self.assertEqual((actual["status"],actual["verified"]),("expired",7))
         self.assertEqual(len([p for _,p in self.bridge.writes if p["dynamics"]["duration"]==melody.FADE_MS]),28)
         self.assertTrue(all(not p["on"]["on"] or p["dimming"]["brightness"]<=20 for _,p in self.bridge.writes[:28]))
+
+    def test_realistic_delayed_quantization_and_restore(self):
+        request=self.bridge.request
+        # All seven finish later than advertised; early reads through the
+        # transition are neither successful ownership nor an external edit.
+        def delayed(method,path):
+            value=request(method,path); rid=path.split("/")[-1]
+            end=self.bridge.ready.get(rid,0)
+            if end and self.bridge.now < end+1.0:
+                item=value["data"][0]
+                if not item["color_temperature"].get("mirek_valid"):
+                    item["color"]["xy"]["x"]+=.025
+                else:
+                    item["color_temperature"]["mirek"]+=12
+            return value
+        baseline=[sig.snapshot(v) for v in self.items.values()]
+        with patch.object(self.bridge,"request",delayed):
+            result=self.call("--apply","--minutes",".2")
+        self.assertEqual((result["verified"],result["external_change"],result["pending"]),(7,0,0))
+        self.assertEqual([sig.snapshot(v) for v in self.items.values()],baseline)
+
+    def test_priority_actual_shared_lock_handoff_and_receipt(self):
+        lease=melody.EffectLease(self.base); self.assertTrue(lease.acquire())
+        session="unit-ambient"
+        sig.atomic_json(self.base/sig.AMBIENT_SESSION,{"token":session,"expiry":sig.utc_now().timestamp()+40})
+        sig.atomic_json(self.journal,[{"placeholder":"ambient baseline retained"}])
+        printer=self.base/sig.PRINT_JOURNAL
+        completion=sig.Completion("unit-job",sig.utc_now(),("FF0000",))
+        results=[]
+        calls=[]
+        def cue(*args,**kwargs):
+            with sig.effect_lock(self.base) as acquired: self.assertFalse(acquired)
+            self.assertTrue(sig.holiday_pending(self.base))
+            self.assertEqual(sig.marker(self.base,sig.PRIORITY_REQUEST),sig.marker(self.base,sig.PRIORITY_YIELD))
+            calls.append(True)
+            kwargs["handoff_receipt"][IDS[0]]={"before":{"a":1},"after":{"a":2}}
+            return "signaled"
+        def printer_worker():
+            results.append(sig.signal(None,IDS[:4],completion,printer,allow=lambda *a,**k:True,sleeper=lambda _:time.sleep(.02)))
+        try:
+            with patch.object(sig,"_signal_locked",cue):
+                thread=threading.Thread(target=printer_worker,daemon=True);thread.start()
+                for _ in range(100):
+                    if sig.marker(self.base,sig.PRIORITY_REQUEST):break
+                    time.sleep(.01)
+                self.assertTrue(sig.marker(self.base,sig.PRIORITY_REQUEST))
+                receipt=melody.priority_checkpoint(lease,session,lambda _:time.sleep(.02))
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(results,["signaled"]); self.assertEqual(calls,[True]); self.assertTrue(lease.acquired)
+            self.assertEqual(receipt,{IDS[0]:{"before":{"a":1},"after":{"a":2}}})
+            self.assertTrue(sig.holiday_pending(self.base))
+            self.assertFalse(sig.marker(self.base,sig.PRIORITY_REQUEST));self.assertFalse(sig.marker(self.base,sig.PRIORITY_YIELD))
+            self.assertFalse(sig.marker(self.base,sig.PRIORITY_RESULT))
+        finally: lease.release()
+
+    def test_priority_never_request_quiet_stale_or_welcome(self):
+        lease=melody.EffectLease(self.base); self.assertTrue(lease.acquire())
+        try:
+            now=sig.utc_now(); printer=self.base/sig.PRINT_JOURNAL
+            sig.atomic_json(self.base/sig.AMBIENT_SESSION,{"token":"unit","expiry":now.timestamp()+20})
+            result=sig.signal(None,IDS[:4],sig.Completion("job",now,()),printer,allow=lambda *a,**k:False)
+            self.assertEqual(result,"suppressed")
+            self.assertFalse(sig.marker(self.base,sig.PRIORITY_REQUEST))
+            (self.base/sig.AMBIENT_SESSION).unlink()
+            result=sig.signal(None,IDS[:4],sig.Completion("job2",now,()),printer,allow=lambda *a,**k:True)
+            self.assertEqual(result,"suppressed_busy")
+            self.assertFalse(sig.marker(self.base,sig.PRIORITY_REQUEST))
+        finally: lease.release()
 
     def test_exact_distinct_seven_and_read_only_preview(self):
         for invalid in (NAMES[:6], NAMES, NAMES[:6]+[NAMES[0]], NAMES[:6]+[IDS[0]],

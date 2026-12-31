@@ -9,23 +9,23 @@ import math
 import re
 import sys
 import time
+import uuid
 
 import hue_agent as hue
 import print_signal as sig
+import ambient_design as ambient
 
 
 COUNT = 7
-PERIOD = 180.0
+PERIOD = ambient.PERIOD
 WELCOME_SECONDS = 20.0
-FRAME = 5.0
-FADE_MS = 4000
+FRAME = ambient.FRAME
+FADE_MS = ambient.FADE_MS
 RESTORE_MS = 3000
 SETTLE = FADE_MS / 1000 + 0.3
 CAP = 20.0
 STOP = "holiday-melody-stop"
 
-# Rich but dim holiday hues, ordered around the color wheel to avoid bleaching between opposite tones.
-PALETTE = tuple(sig.color_xy(c) for c in ("FFA629", "75D451", "24C0B9", "509DEB", "A05BE0", "E94F85"))
 # Generic rose/chrysanthemum palette: creamy ivory, peach-coral, pink, lilac, muted raspberry, ivory.
 WELCOME_PALETTE = ((.3391,.3559),(.3953,.3531),(.3488,.3056),(.3192,.2949),(.3563,.2889),(.3391,.3559))
 
@@ -35,13 +35,7 @@ class MelodyError(hue.HueError):
 
 
 def palette(seconds, index=0):
-    """Periodic quintic crossfades: zero velocity and acceleration at each join."""
-    phase = (seconds / PERIOD + index / COUNT) % 1 * len(PALETTE)
-    i = int(phase)
-    t = phase - i
-    weight = t**3 * (10 - 15*t + 6*t*t)
-    a, b = PALETTE[i], PALETTE[(i+1) % len(PALETTE)]
-    return tuple(x + (y-x)*weight for x, y in zip(a, b))
+    return ambient.palette(seconds,index)
 
 
 def welcome_palette(seconds, index=0):
@@ -107,7 +101,99 @@ def observed(lights, rid):
         return None  # An active scene/effect is not ours.
 
 
-def play(lights, voices, journal, stop, seconds, clock, sleep):
+def settled_batch(lights, entries, sleep, *, external_ok=False):
+    """Poll a whole frame together, accepting two consecutive identical
+    bridge fingerprints, not merely an intermediate transition sample."""
+    pending=dict(entries)
+    results={}
+    previous={}
+    for attempt in range(8):
+        for rid,entry in list(pending.items()):
+            expected=entry["expected"]
+            prior=entry.get("previous_observed",entry.get("before"))
+            resource=lights.get(rid)
+            if external_ok and resource.get("effects",{}).get("status") not in (None,"no_effect"):
+                results[rid]=None; pending.pop(rid); continue
+            try: actual=sig.snapshot(resource)
+            except hue.HueError: actual=None
+            if (external_ok and actual is not None and prior and prior["on"]["on"]
+                    and expected["on"]["on"] and not actual["on"]["on"]):
+                results[rid]=actual; pending.pop(rid); continue
+            match=actual is not None and (sig.matches(actual,expected) or
+                (not expected["on"]["on"] and expected["dimming"]["brightness"]==0
+                 and sig.visible_off_matches(actual,expected)))
+            if match and actual==previous.get(rid):
+                results[rid]=actual; pending.pop(rid)
+            else:
+                previous[rid]=actual
+        if not pending: break
+        if attempt<7: sleep(.30)
+    # Unsettled/mismatching values are never promoted to ownership. They can
+    # be released, or conditionally revisited by write-ahead recovery.
+    for rid in pending:
+        actual=previous.get(rid)
+        if actual is None and not external_ok:
+            raise MelodyError("State did not settle to a verifiable static light.")
+        if actual is not None and sig.matches(actual,pending[rid]["expected"]):
+            raise MelodyError("State has not stabilized; keep restoration journal.")
+        results[rid]=actual
+    return results
+
+
+def settled_read(lights,rid,expected,sleep):
+    return settled_batch(lights,{rid:{"expected":expected}},sleep)[rid]
+
+
+class EffectLease:
+    def __init__(self, base):
+        self.base=base
+        self.ctx=None
+        self.acquired=False
+    def acquire(self):
+        self.ctx=sig.effect_lock(self.base)
+        self.acquired=self.ctx.__enter__()
+        if not self.acquired:
+            self.release()
+        return self.acquired
+    def release(self):
+        if self.ctx is not None:
+            self.ctx.__exit__(None,None,None)
+        self.ctx=None
+        self.acquired=False
+    def __enter__(self): return self.acquire()
+    def __exit__(self,*_): self.release()
+
+
+def priority_checkpoint(lease,session,sleep):
+    if not session:
+        return
+    base=lease.base
+    request=sig.marker(base,sig.PRIORITY_REQUEST)
+    token=request.get("token")
+    if (request.get("session")!=session or not isinstance(token,str) or
+            not isinstance(request.get("deadline"),(int,float)) or sig.utc_now().timestamp()>request["deadline"]):
+        return
+    # We own a settled frame and its original holiday journal. Hold no light
+    # writer lease while the printer performs its independently journaled cue.
+    sig.atomic_json(base/sig.PRIORITY_YIELD,request)
+    lease.release()
+    try:
+        for _ in range(180):
+            if sig.marker(base,sig.PRIORITY_REQUEST)!=request and lease.acquire():
+                if sig.load_json(base/sig.PRINT_JOURNAL,[])!=[]:
+                    raise MelodyError("Printer restoration pending; melody paused safely.")
+                receipt=sig.marker(base,sig.PRIORITY_RESULT)
+                if receipt.get("token")==token:
+                    sig.marker_remove(base,sig.PRIORITY_RESULT,token)
+                    return receipt.get("states",{})
+                return
+            sleep(.2)
+        raise MelodyError("Printer priority handoff timed out; melody not resumed.")
+    finally:
+        sig.marker_remove(base,sig.PRIORITY_YIELD,token)
+
+
+def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, session=None):
     entries = {}
     start = clock()
     deadline = start + seconds
@@ -123,7 +209,22 @@ def play(lights, voices, journal, stop, seconds, clock, sleep):
         if entries.pop(rid, None) is not None:
             save()
 
+    def checkpoint():
+        if lease is None: return
+        receipt=priority_checkpoint(lease,session,sleep)
+        if not isinstance(receipt,dict): return
+        # Accept a changed quantized fingerprint only with the print cue's
+        # exact before+verified after receipt and fresh exact current readback.
+        for rid,value in receipt.items():
+            entry=entries.get(rid)
+            if (entry and isinstance(value,dict) and entry.get("expected_observed")==value.get("before")
+                    and observed(lights,rid)==value.get("after")):
+                entry["expected_observed"]=value["after"]
+                save()
+
     while voices and not done():
+        checkpoint()
+        if done(): break
         beat = clock()
         issued = []
         for rid, voice in list(voices.items()):
@@ -150,9 +251,10 @@ def play(lights, voices, journal, stop, seconds, clock, sleep):
             break
         # Even a stop or deadline cannot shorten the last lamp's transition.
         sleep(SETTLE)
+        settled=settled_batch(lights,{rid:entries[rid] for rid in issued},sleep,external_ok=True)
         for rid in issued:
-            actual = observed(lights, rid)
             entry = entries[rid]
+            actual = settled[rid]
             if actual is None or not sig.matches(actual, entry["expected"]):
                 if actual is not None and actual == entry.get("previous_observed"):
                     raise MelodyError("A light did not advance; ending the melody.")
@@ -161,6 +263,7 @@ def play(lights, voices, journal, stop, seconds, clock, sleep):
             entry.pop("previous_observed", None)
             entry["expected_observed"] = actual
             save()
+        checkpoint()
         # Real elapsed time sets the phase; never burst through missed frames.
         pause = min(beat + FRAME, deadline) - clock()
         if voices and pause > 0 and not done():
@@ -185,7 +288,7 @@ def restore(client, journal, allowed, sleep, *, restart=False):
         sleep(SETTLE)
     outcome = {}
     pending = sig.recover_locked(sig.Lights(client, RESTORE_MS), journal, allowed,
-                                 sleeper=sleep, settle_sec=RESTORE_MS/1000 + .3, outcome=outcome)
+                                 sleeper=sleep, settle_sec=RESTORE_MS/1000 + .3, outcome=outcome, settle_read=settled_read)
     return {"pending": pending, **outcome}
 
 
@@ -213,10 +316,13 @@ def run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep)
         raise MelodyError("Recovery needs only --recover and the seven selectors.")
 
     journal = base / sig.HOLIDAY_JOURNAL
-    lock = sig.effect_lock(base) if args.apply or args.recover else nullcontext(True)
+    lease = EffectLease(base) if args.apply or args.recover else None
+    lock = lease if lease is not None else nullcontext(True)
     with lock as acquired:
         if not acquired:
             raise MelodyError("Another effect owns the lights; nothing queued.")
+        if args.recover and sig.load_json(base/sig.PRINT_JOURNAL,[])!=[]:
+            raise MelodyError("Printer restoration pending; melody recovery not started.")
         if args.apply:
             if sig.holiday_pending(base):
                 raise MelodyError("Pending melody journal; use --recover first.")
@@ -239,14 +345,22 @@ def run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep)
                     "fade_ms": FADE_MS,
                     "levels": [voices[rid].level if rid in voices else None for rid in ids]}
         initial = len(voices)
+        session=uuid.uuid4().hex if preset=="ambient" else None
+        if session:
+            sig.atomic_json(base/sig.AMBIENT_SESSION,{"token":session,"expiry":sig.utc_now().timestamp()+duration+60})
         try:
             status = play(sig.Lights(client, FADE_MS), voices, journal, stop,
-                          duration, clock, sleep)
+                          duration, clock, sleep,lease=lease,session=session)
         except KeyboardInterrupt:
             status = "interrupted"
         finally:
-            result = restore(client, journal, ids, sleep)
-            stop.unlink(missing_ok=True)
+            try:
+                if not lease.acquired or sig.load_json(base/sig.PRINT_JOURNAL,[])!=[]:
+                    raise MelodyError("Shared lighting restoration pending; no conflicting writes.")
+                result = restore(client, journal, ids, sleep)
+            finally:
+                if session: sig.marker_remove(base,sig.AMBIENT_SESSION,session)
+                stop.unlink(missing_ok=True)
         result["external_change"] += initial - len(voices)
         return {"status": status, "preset": preset, "skipped_off": COUNT-initial, **result}
 
