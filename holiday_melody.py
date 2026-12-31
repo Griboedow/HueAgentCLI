@@ -5,6 +5,8 @@ import argparse
 from contextlib import nullcontext
 from dataclasses import dataclass
 import json
+import http.client
+import ssl
 import math
 import re
 import sys
@@ -15,6 +17,7 @@ import hue_agent as hue
 import print_signal as sig
 import ambient_design as ambient
 import bouquet_design as bouquet
+import motion_score as score
 
 
 COUNT = 7
@@ -24,8 +27,9 @@ FRAME = ambient.FRAME
 FADE_MS = ambient.FADE_MS
 RESTORE_MS = 3000
 SETTLE = FADE_MS / 1000 + 0.3
-CAP = 20.0
+CAP = 15.0
 STOP = "holiday-melody-stop"
+STATUS = "holiday-melody-status.json"
 
 # Four sequential foreground shades, then their three companion voices.
 WELCOME_ORDER=(0,2,4,6,1,3,5)
@@ -33,6 +37,46 @@ WELCOME_ORDER=(0,2,4,6,1,3,5)
 
 class MelodyError(hue.HueError):
     """Only fixed, non-identifying messages may be displayed."""
+
+
+class FastLocalClient(hue.Client):
+    """One verified vendor-TLS connection for the active melody only.
+
+    GET is safe to retry once when the connection dies; PUT is never retried
+    automatically, since the write-ahead journal handles an ambiguous outcome.
+    """
+    def __init__(self,config):
+        super().__init__(config)
+        self.conn=None
+    def close(self):
+        if self.conn is not None:self.conn.close()
+        self.conn=None
+    def __enter__(self):return self
+    def __exit__(self,*_):self.close()
+    def request(self,method,path,body=None,*,auth=True):
+        headers={"Accept":"application/json"}
+        if auth:headers["hue-application-key"]=self.config.key
+        payload=None
+        if body is not None:
+            payload=json.dumps(body,separators=(",",":"),allow_nan=False).encode("utf-8")
+            headers["Content-Type"]="application/json"
+        attempts=2 if method=="GET" else 1
+        for i in range(attempts):
+            if self.conn is None:self.conn=hue.BridgeConnection(self.config.host,self.config.bridge_id)
+            try:
+                self.conn.request(method,path,body=payload,headers=headers)
+                response=self.conn.getresponse()
+                raw=response.read(hue.MAX_RESPONSE+1)
+                if len(raw)>hue.MAX_RESPONSE:raise MelodyError("Bridge response exceeded the size limit.")
+                if response.status not in range(200,300):raise MelodyError(f"Bridge returned HTTP {response.status}.")
+                try:return json.loads(raw)
+                except (ValueError,UnicodeError):raise MelodyError("Bridge did not return valid JSON.") from None
+            except (ssl.SSLError,OSError,http.client.HTTPException):
+                self.close()
+                if i+1==attempts:raise MelodyError("Secure local connection failed.") from None
+            except MelodyError:
+                self.close()
+                raise
 
 
 def palette(seconds, index=0):
@@ -61,12 +105,23 @@ class Voice:
     level: float
     gamut: dict
     preset: str = "ambient"
+    minimum: float = 1.0
 
     def command(self, seconds):
         point = welcome_palette(min(3,max(0,int((seconds+.5)/FRAME)))*FRAME,self.index) if self.preset == "welcome" else palette(seconds,self.index)
         x, y = sig.clip_xy(point, self.gamut)
         return {"on": {"on": True}, "dimming": {"brightness": self.level},
                 "color": {"xy": {"x": round(x, 4), "y": round(y, 4)}}}
+
+
+    def score_command(self, note):
+        point, accent = note
+        x,y=sig.clip_xy(point,self.gamut)
+        # An already dimmer lamp never gets a brighter note; keep every
+        # participating voice on, including backgrounds, while owned.
+        brightness=min(self.level,max(self.minimum,self.level*accent))
+        return {"on":{"on":True},"dimming":{"brightness":brightness},
+                "color":{"xy":{"x":round(x,4),"y":round(y,4)}}}
 
 
 def prepare(selected, allow_off, preset="ambient"):
@@ -82,8 +137,8 @@ def prepare(selected, allow_off, preset="ambient"):
             level = min(level, original)
         if not (0 <= original <= 100 and 0 < minimum <= level <= CAP):
             raise MelodyError("A light cannot play at a safe, restorable level.")
-        voice = Voice(i, before, level, resource.get("color", {}).get("gamut"), preset)
-        voice.command(0)  # Preflight every participating lamp before the first PUT.
+        voice = Voice(i, before, level, resource.get("color", {}).get("gamut"), preset, minimum)
+        voice.score_command(score.frame(0,preset)[i])  # Preflight all initial notes.
         voices[resource["id"]] = voice
     return voices
 
@@ -96,13 +151,13 @@ def observed(lights, rid):
         return None  # An active scene/effect is not ours.
 
 
-def settled_batch(lights, entries, sleep, *, external_ok=False):
+def settled_batch(lights, entries, sleep, *, external_ok=False, interval=.30, attempts=8):
     """Poll a whole frame together, accepting two consecutive identical
     bridge fingerprints, not merely an intermediate transition sample."""
     pending=dict(entries)
     results={}
     previous={}
-    for attempt in range(8):
+    for attempt in range(attempts):
         for rid,entry in list(pending.items()):
             expected=entry["expected"]
             prior=entry.get("previous_observed",entry.get("before"))
@@ -122,7 +177,7 @@ def settled_batch(lights, entries, sleep, *, external_ok=False):
             else:
                 previous[rid]=actual
         if not pending: break
-        if attempt<7: sleep(.30)
+        if attempt<attempts-1: sleep(interval)
     # Unsettled/mismatching values are never promoted to ownership. They can
     # be released, or conditionally revisited by write-ahead recovery.
     for rid in pending:
@@ -188,16 +243,34 @@ def priority_checkpoint(lease,session,sleep):
         sig.marker_remove(base,sig.PRIORITY_YIELD,token)
 
 
-def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, session=None):
+def owns_for_write(lights,rid,fingerprint,sleep):
+    """A transient API report does not relinquish an owned lamp. A stable
+    difference is never overridden, even if it is only a small manual edit."""
+    actual=None
+    for attempt in range(4):
+        actual=observed(lights,rid)
+        if actual==fingerprint:return True,actual
+        if attempt<3:sleep(.15)
+    return False,actual
+
+
+def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, session=None, diagnostics=None, preset="ambient"):
+
     entries = {}
     start = clock()
     deadline = start + seconds
+    beat_index=0
+    diagnostics=diagnostics if diagnostics is not None else {}
+    diagnostics.update(beats=0,commands=0,external_before=0,external_after=0,unexpected_off=0)
 
     def done():
-        return stop.exists() or clock() >= deadline
+        return stop.exists() or clock() >= deadline or (preset=="welcome" and beat_index>=score.WELCOME_BEATS)
 
     def save():
         sig.atomic_json(journal, list(entries.values()))
+
+    def status():
+        sig.atomic_json(journal.with_name(STATUS),{"state":"playing","preset":preset,"owned":len(entries),"diagnostics":diagnostics})
 
     def relinquish(rid):
         del voices[rid]  # Never rejoin, even if a later state looks familiar.
@@ -221,18 +294,24 @@ def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, se
         checkpoint()
         if done(): break
         beat = clock()
+        notes=score.frame(beat_index,preset)
         issued = []
         for rid, voice in list(voices.items()):
-            if done():
-                break
+            if done(): break
             previous = entries.get(rid)
+            desired=voice.score_command(notes[voice.index])
+            if previous and previous["expected"]==desired:
+                continue  # no unnecessary PUT, including unchanged baseline voices
             fingerprint = previous["expected_observed"] if previous else voice.before
-            if observed(lights, rid) != fingerprint:
+            owned,actual=owns_for_write(lights,rid,fingerprint,sleep)
+            if not owned:
+                diagnostics["external_before"]+=1
+                if actual is not None and not actual["on"]["on"] and fingerprint["on"]["on"]:
+                    diagnostics["unexpected_off"]+=1
                 relinquish(rid)
                 continue
-            if done():
-                break
-            entry = {"id": rid, "before": voice.before, "expected": voice.command(beat-start)}
+            if done(): break
+            entry = {"id": rid, "before": voice.before, "expected": desired}
             if previous:
                 entry["previous_observed"] = fingerprint
             if sig.unknown_off_level(voice.before):
@@ -241,29 +320,41 @@ def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, se
             save()  # Persist both possible outcomes before each replacement PUT.
             lights.set(rid, entry["expected"])
             issued.append(rid)
+            diagnostics["commands"]+=1
 
         if not issued:
-            break
+            if not voices or done(): break
+            beat_index+=1
+            diagnostics["beats"]+=1
+            status()
+            sleep(min(score.BEAT,max(0,deadline-clock())))
+            continue
         # Even a stop or deadline cannot shorten the last lamp's transition.
-        sleep(SETTLE)
-        settled=settled_batch(lights,{rid:entries[rid] for rid in issued},sleep,external_ok=True)
+        sleep(score.FADE_MS/1000+.12)
+        settled=settled_batch(lights,{rid:entries[rid] for rid in issued},sleep,external_ok=True,interval=.15,attempts=14)
         for rid in issued:
             entry = entries[rid]
             actual = settled[rid]
             if actual is None or not sig.matches(actual, entry["expected"]):
                 if actual is not None and actual == entry.get("previous_observed"):
                     raise MelodyError("A light did not advance; ending the melody.")
+                diagnostics["external_after"]+=1
+                if actual is not None and not actual["on"]["on"]: diagnostics["unexpected_off"]+=1
                 relinquish(rid)
                 continue
             entry.pop("previous_observed", None)
             entry["expected_observed"] = actual
             save()
         checkpoint()
-        # Real elapsed time sets the phase; never burst through missed frames.
-        pause = min(beat + FRAME, deadline) - clock()
+        beat_index+=1
+        diagnostics["beats"]+=1
+        status()
+        # Device/network overhead may stretch the score, but never burst
+        # through missed beats. The wall-clock deadline is still bounded.
+        pause = min(beat + score.BEAT, deadline) - clock()
         if voices and pause > 0 and not done():
             sleep(pause)
-    return "stopped" if stop.exists() else "expired" if clock() >= deadline else "inactive"
+    return "stopped" if stop.exists() else "expired" if clock() >= deadline or preset=="welcome" and beat_index>=score.WELCOME_BEATS else "inactive"
 
 
 def restore(client, journal, allowed, sleep, *, restart=False):
@@ -288,6 +379,13 @@ def restore(client, journal, allowed, sleep, *, restart=False):
 
 
 def run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep):
+    if client is not None or args.stop or not (args.apply or args.recover):
+        return _run(args,client=client,base=base,clock=clock,sleep=sleep)
+    with FastLocalClient(hue.load_config()) as client:
+        return _run(args,client=client,base=base,clock=clock,sleep=sleep)
+
+
+def _run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep):
     base = base or sig.private_dir()
     stop = base / STOP
     if args.stop:
@@ -335,17 +433,18 @@ def run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep)
 
         voices = prepare(selected, args.allow_off, preset)
         if not args.apply:
-            return {"status": "dry-run", "minutes": duration/60, "period_seconds": PERIOD if preset == "ambient" else None,
+            return {"status": "dry-run", "minutes": duration/60, "period_seconds": score.PERIOD_BEATS*score.BEAT if preset == "ambient" else None,
                     "preset": preset, "duration_seconds": duration,
-                    "fade_ms": FADE_MS,
+                    "fade_ms": score.FADE_MS, "beat_seconds":score.BEAT,
                     "levels": [voices[rid].level if rid in voices else None for rid in ids]}
         initial = len(voices)
-        session=uuid.uuid4().hex if preset=="ambient" else None
+        diagnostics={}
+        session=uuid.uuid4().hex
         if session:
-            sig.atomic_json(base/sig.AMBIENT_SESSION,{"token":session,"expiry":sig.utc_now().timestamp()+duration+60})
+            sig.atomic_json(base/sig.AMBIENT_SESSION,{"token":session,"expiry":sig.utc_now().timestamp()+duration+60,"preset":preset})
         try:
-            status = play(sig.Lights(client, FADE_MS), voices, journal, stop,
-                          duration, clock, sleep,lease=lease,session=session)
+            status = play(sig.Lights(client, score.FADE_MS), voices, journal, stop,
+                          duration, clock, sleep,lease=lease,session=session,diagnostics=diagnostics,preset=preset)
         except KeyboardInterrupt:
             status = "interrupted"
         finally:
@@ -357,7 +456,9 @@ def run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep)
                 if session: sig.marker_remove(base,sig.AMBIENT_SESSION,session)
                 stop.unlink(missing_ok=True)
         result["external_change"] += initial - len(voices)
-        return {"status": status, "preset": preset, "skipped_off": COUNT-initial, **result}
+        report={"status": status, "preset": preset, "skipped_off": COUNT-initial, **result, "diagnostics":diagnostics}
+        sig.atomic_json(base/STATUS,report)
+        return report
 
 
 class Parser(argparse.ArgumentParser):

@@ -58,8 +58,8 @@ class Bridge:
         journal = sig.load_json(self.base / sig.HOLIDAY_JOURNAL, [])
         entry = next(e for e in journal if e["id"] == rid)
         duration = payload["dynamics"]["duration"]
-        assert duration >= 2000
-        if duration == melody.FADE_MS:
+        assert duration in (melody.score.FADE_MS,melody.RESTORE_MS)
+        if duration == melody.score.FADE_MS:
             assert entry["expected"] == {k: v for k, v in payload.items() if k != "dynamics"}
         self.ready[rid] = self.now + duration / 1000
         self.writes.append((rid, copy.deepcopy(payload)))
@@ -70,7 +70,7 @@ class Bridge:
         item["dimming"].update(payload.get("dimming", {"brightness": 0}))
         if "color" in payload:
             xy = copy.deepcopy(payload["color"]["xy"])
-            if duration == melody.FADE_MS:
+            if duration == melody.score.FADE_MS:
                 xy["x"] += .001  # Bridge quantization is not a manual edit.
             item["color"]["xy"] = xy
             item["color_temperature"]["mirek_valid"] = False
@@ -129,8 +129,9 @@ class MelodyTests(unittest.TestCase):
             self.call("--preset", "welcome", "--minutes", "2")
         actual = self.call("--apply", "--preset", "welcome")
         self.assertEqual((actual["status"],actual["verified"]),("expired",7))
-        self.assertEqual(len([p for _,p in self.bridge.writes if p["dynamics"]["duration"]==melody.FADE_MS]),28)
-        self.assertTrue(all(not p["on"]["on"] or p["dimming"]["brightness"]<=20 for _,p in self.bridge.writes[:28]))
+        notes=[p for _,p in self.bridge.writes if p["dynamics"]["duration"]==melody.score.FADE_MS]
+        self.assertGreater(len(notes),14)
+        self.assertTrue(all(p["on"]["on"] and p["dimming"]["brightness"]<=15 for p in notes))
 
     def test_realistic_delayed_quantization_and_restore(self):
         request=self.bridge.request
@@ -201,6 +202,69 @@ class MelodyTests(unittest.TestCase):
             self.assertFalse(sig.marker(self.base,sig.PRIORITY_REQUEST))
         finally: lease.release()
 
+    def test_dynamic_score_both_fixtures_and_never_dark(self):
+        for preset,limit in (("ambient",melody.score.PERIOD_BEATS),("welcome",melody.score.WELCOME_BEATS)):
+            frames=[melody.score.frame(i,preset) for i in range(limit)]
+            for f in frames:
+                self.assertEqual(len(f),7)
+                self.assertTrue(all(0<x<1 and 0<y<1 and x+y<1 and .25<=level<=1 for (x,y),level in f))
+            for a,b in zip(frames,frames[1:]):
+                self.assertTrue(any(x!=y for x,y in zip(a[:4],b[:4])))
+                self.assertTrue(any(x!=y for x,y in zip(a[4:],b[4:])))
+            for i in range(7):
+                self.assertGreater(len(set(f[i][0] for f in frames)),2)
+
+    def test_prewrite_transient_report_does_not_relinquish(self):
+        request=self.bridge.request; glitched=[False]
+        def transient(method,path):
+            value=request(method,path);rid=path.split("/")[-1]
+            entry=next((e for e in sig.load_json(self.journal,[]) if e["id"]==rid),{})
+            if rid==IDS[0] and "expected_observed" in entry and not glitched[0]:
+                glitched[0]=True
+                value["data"][0]["color"]["xy"]["x"]+=.01
+            return value
+        with patch.object(self.bridge,"request",transient):
+            result=self.call("--apply","--minutes",".16")
+        self.assertTrue(glitched[0]);self.assertEqual(result["external_change"],0)
+        self.assertEqual(result["verified"],7)
+
+    def test_fast_tls_client_reuses_connection_and_never_retries_put(self):
+        calls=[]; instances=[]
+        class Response:
+            status=200
+            def read(self,_): return b'{"data":[]}'
+        class Connection:
+            def __init__(self,*args):instances.append(self);self.fail=False
+            def request(self,method,path,**kwargs):
+                calls.append(method)
+                if self.fail:raise OSError("private details")
+            def getresponse(self):return Response()
+            def close(self):pass
+        with patch.object(hue,"BridgeConnection",Connection):
+            with melody.FastLocalClient(hue.Config("127.0.0.1","unit","unit")) as client:
+                self.assertEqual(client.request("GET","/test"),{"data":[]})
+                self.assertEqual(client.request("GET","/test"),{"data":[]})
+                self.assertEqual(len(instances),1)
+                instances[-1].fail=True
+                self.assertEqual(client.request("GET","/test"),{"data":[]})
+                self.assertEqual(len(instances),2)
+                instances[-1].fail=True
+                with self.assertRaises(melody.MelodyError):client.request("PUT","/test",{})
+                self.assertEqual(calls.count("PUT"),1)
+                self.assertEqual(len(instances),2)
+
+    def test_welcome_exposes_priority_session_while_playing(self):
+        seen=[]; original=self.bridge.sleep
+        def observe(seconds):
+            original(seconds)
+            if not seen:
+                session=sig.marker(self.base,sig.AMBIENT_SESSION)
+                if session:seen.append(session)
+        result=self.call("--apply","--preset","welcome",sleep=observe)
+        self.assertEqual(result["verified"],7)
+        self.assertTrue(seen and seen[0].get("preset")=="welcome")
+        self.assertFalse(sig.marker(self.base,sig.AMBIENT_SESSION))
+
     def test_exact_distinct_seven_and_read_only_preview(self):
         for invalid in (NAMES[:6], NAMES, NAMES[:6]+[NAMES[0]], NAMES[:6]+[IDS[0]],
                         NAMES[:6]+["Test voice"], NAMES[:6]+[" "]):
@@ -230,9 +294,11 @@ class MelodyTests(unittest.TestCase):
         original = [sig.snapshot(r) for r in self.items.values()]
         result = self.call("--apply", "--minutes", ".18")  # Beats at 0, 5, 10 s.
         self.assertEqual((result["status"], result["verified"]), ("expired", 6))
-        self.assertEqual([rid for rid, _ in self.bridge.writes], IDS[:6]*4)
-        levels = [p["dimming"]["brightness"] for _, p in self.bridge.writes[:18]]
-        self.assertEqual(levels, ([6] + [15]*5)*3)
+        notes=[(rid,p) for rid,p in self.bridge.writes if p["dynamics"]["duration"]==melody.score.FADE_MS]
+        self.assertEqual({rid for rid,_ in notes},set(IDS[:6]))
+        self.assertTrue(all(p["on"]["on"] and p["dimming"]["brightness"]<=15 for _,p in notes))
+        self.assertTrue(all(p["dimming"]["brightness"]<=6 for rid,p in notes if rid==IDS[0]))
+        self.assertGreater(result["diagnostics"]["beats"],3)
         self.assertEqual([sig.snapshot(r) for r in self.items.values()], original)
         self.assertEqual(sig.load_json(self.journal, None), [])
 
@@ -247,27 +313,33 @@ class MelodyTests(unittest.TestCase):
         self.assertFalse(any(self.items[r]["on"]["on"] for r in IDS[5:7]))
 
     def test_manual_changes_during_and_after_fade_never_rejoin(self):
+        first=[True]
         def manual(seconds):
             self.bridge.sleep(seconds)
-            if self.bridge.now == melody.SETTLE:
+            if first[0]:
+                first[0]=False
                 self.items[IDS[0]]["on"]["on"] = False
                 self.items[IDS[2]]["effects"] = {"status": "candle"}
-            if self.bridge.now == melody.FRAME:
-                e = sig.load_json(self.journal, [])[0]
-                self.assertNotEqual(e["expected"], e["expected_observed"])
-                # Smaller than command tolerance, but not the observed fingerprint.
-                self.items[IDS[1]]["color"]["xy"]["x"] += .0001
-        result = self.call("--apply", "--minutes", ".2", sleep=manual)
-        self.assertEqual(result["external_change"], 3)
-        for rid in IDS[:3]:
-            self.assertEqual(sum(r == rid for r, _ in self.bridge.writes), 1)
+        request=self.bridge.request
+        changed=[False]
+        def tiny(method,path):
+            rid=path.split("/")[-1]
+            entry=next((e for e in sig.load_json(self.journal,[]) if e["id"]==rid),{})
+            if rid==IDS[1] and "expected_observed" in entry and not changed[0]:
+                changed[0]=True
+                self.items[rid]["color"]["xy"]["x"]+=.0001
+            return request(method,path)
+        with patch.object(self.bridge,"request",tiny):
+            result=self.call("--apply","--minutes",".2",sleep=manual)
+        self.assertEqual(result["external_change"],3)
+        for rid in IDS[:3]: self.assertEqual(sum(r==rid for r,_ in self.bridge.writes),1)
         self.assertFalse(self.items[IDS[0]]["on"]["on"])
-        self.assertEqual(result["verified"], 4)
+        self.assertEqual(result["verified"],4)
 
     def test_marker_only_and_stop_mid_transition(self):
         def request_stop(seconds):
             self.bridge.sleep(seconds)
-            if self.bridge.now == melody.SETTLE:
+            if self.bridge.now == melody.score.FADE_MS/1000+.12:
                 with patch.object(hue, "load_config", side_effect=AssertionError):
                     melody.run(melody.parser().parse_args(["--stop"]), base=self.base)
                 self.assertTrue((self.base / melody.STOP).exists())
@@ -309,8 +381,8 @@ class MelodyTests(unittest.TestCase):
         update = self.bridge.update
 
         def lost(kind, rid, payload):
-            if (rid == IDS[2] and self.bridge.now >= melody.FRAME
-                    and payload["dynamics"]["duration"] == melody.FADE_MS):
+            if (rid == IDS[2] and self.bridge.now >= melody.score.BEAT
+                    and payload["dynamics"]["duration"] == melody.score.FADE_MS):
                 raise hue.HueError("not delivered")
             update(kind, rid, payload)
 

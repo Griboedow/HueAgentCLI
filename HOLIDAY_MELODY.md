@@ -13,17 +13,25 @@ Replace A–G locally. The default **dry run** reads Hue and prints only a plan:
 brightness by position (`null` means off and skipped), timing and no identifiers.
 Append `--apply` to loop for **20 minutes**, or `--apply --minutes 8` for a
 shorter ambient run (positive, at most 60 minutes). For a distinct one-shot
-welcome, append `--preset welcome --apply` instead (20-second travelling raspberry rose with peach/coral, blush, lilac, fuchsia and two ivory accents
+welcome, append `--preset welcome --apply` instead (20-second paired blossom score with peach/coral, lilac/pink, raspberry, fuchsia and ivory accents
 melody, then gradual restoration; no repeat). `--allow-off` explicitly includes
 initially off lamps. If Hue hides their remembered brightness, power and color
 can be restored but the hidden level cannot be verified.
 
-The seven spatial voices form a saturated festive garland, with honey/amber and glowing
-ember at the ends, emerald, raspberry, turquoise/ice, garnet and iris/violet
-in between. Each moves gently within its own hue family, and the 180-second
-ensemble repeats seamlessly. Four-second fades start about five seconds apart. Brightness stays
-at 15% or the lamp's minimum, never above 20% or an initially dimmer lit
-level. Participating lights need restorable state and an advertised xy gamut.
+The dynamic score drives two fixture groups: four foreground voices followed
+by three companion voices. Both participate on each beat. Seven selected
+lights begin with a positive dim baseline; only changed accents and tails
+receive writes on subsequent beats. Color and dimming use gentle sub-second
+fades, not flashes, and a light is never intentionally switched off during
+playback. The command brightness never exceeds 15%, or a lower initial lit
+level. The exact visual score and timing are in `MOTION_DESIGN.md`.
+
+Every write has a persisted baseline and expected state. A transient mismatch
+gets a bounded exact-fingerprint re-check before relinquishing ownership;
+real external changes are not overridden. A verified persistent TLS connection
+reduces network latency; ambiguous PUT outcomes are never retried automatically.
+Diagnostic counts distinguish pre-command changes, post-fade changes and unexpected
+off states without recording names or IDs.
 
 **Stop:** press Ctrl-C or run `python holiday_melody.py --stop` separately.
 This command only touches the melody marker, not the bridge or watcher. An
@@ -42,11 +50,11 @@ not names or keys. Don't delete it to start another run.
 
 Both scripts must use the updated `print_signal.py` and the same Hue Agent
 user directory. The shared nonblocking lock is separate from the watcher's
-lifetime lock. The watcher keeps listening. During an ambient loop only, a fresh verified
-successful daytime completion can request priority. The ambient waits for
-its current frame to settle, yields its lock, preserves its original baseline
-journal, and resumes its elapsed phase after the printer cue restores the
-settled island state. A short welcome is not interrupted. Quiet hours, stale
+lifetime lock. The watcher keeps listening. During either melody, a fresh verified successful daytime completion can
+request priority. The current effect waits for its frame to settle, yields
+its lock, preserves its original baseline journal, and resumes its next beat
+after the printer cue restores the settled island state, provided it has not
+expired. Otherwise, it restores the baseline and ends. Quiet hours, stale
 events, failed handoffs and other busy conditions still suppress without replay.
 A pending restoration blocks competing writes; a cross-effect receipt only
 updates a fingerprint if both the prior expected state and the actual restored
