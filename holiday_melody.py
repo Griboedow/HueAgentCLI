@@ -14,11 +14,12 @@ import uuid
 import hue_agent as hue
 import print_signal as sig
 import ambient_design as ambient
+import bouquet_design as bouquet
 
 
 COUNT = 7
 PERIOD = ambient.PERIOD
-WELCOME_SECONDS = 20.0
+WELCOME_SECONDS = bouquet.WELCOME_SECONDS
 FRAME = ambient.FRAME
 FADE_MS = ambient.FADE_MS
 RESTORE_MS = 3000
@@ -26,8 +27,8 @@ SETTLE = FADE_MS / 1000 + 0.3
 CAP = 20.0
 STOP = "holiday-melody-stop"
 
-# Generic rose/chrysanthemum palette: creamy ivory, peach-coral, pink, lilac, muted raspberry, ivory.
-WELCOME_PALETTE = ((.3391,.3559),(.3953,.3531),(.3488,.3056),(.3192,.2949),(.3563,.2889),(.3391,.3559))
+# Four sequential foreground shades, then their three companion voices.
+WELCOME_ORDER=(0,2,4,6,1,3,5)
 
 
 class MelodyError(hue.HueError):
@@ -38,15 +39,9 @@ def palette(seconds, index=0):
     return ambient.palette(seconds,index)
 
 
-def welcome_palette(seconds, index=0):
-    """One floral welcome: a gentle peach/pink/lilac accent across seven voices."""
-    # About 0.7s spacing. No abrupt wrap: the last note settles on warm ivory.
-    transition = min(1.0, max(0.0, (seconds - index * .7) / 12.5))
-    phase = transition * (len(WELCOME_PALETTE)-1)
-    i = min(int(phase), len(WELCOME_PALETTE)-2)
-    t = phase-i
-    weight = t**3*(10-15*t+6*t*t)
-    return tuple(x+(y-x)*weight for x,y in zip(WELCOME_PALETTE[i],WELCOME_PALETTE[i+1]))
+def welcome_palette(seconds,index=0):
+    """The travelling raspberry rose visits the four foreground shades."""
+    return bouquet.palette(seconds,WELCOME_ORDER[index])
 
 
 def select(client, selectors):
@@ -68,7 +63,7 @@ class Voice:
     preset: str = "ambient"
 
     def command(self, seconds):
-        point = welcome_palette(seconds,self.index) if self.preset == "welcome" else palette(seconds,self.index)
+        point = welcome_palette(min(3,max(0,int((seconds+.5)/FRAME)))*FRAME,self.index) if self.preset == "welcome" else palette(seconds,self.index)
         x, y = sig.clip_xy(point, self.gamut)
         return {"on": {"on": True}, "dimming": {"brightness": self.level},
                 "color": {"xy": {"x": round(x, 4), "y": round(y, 4)}}}

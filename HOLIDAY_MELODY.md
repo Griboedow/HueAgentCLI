@@ -13,14 +13,14 @@ Replace A–G locally. The default **dry run** reads Hue and prints only a plan:
 brightness by position (`null` means off and skipped), timing and no identifiers.
 Append `--apply` to loop for **20 minutes**, or `--apply --minutes 8` for a
 shorter ambient run (positive, at most 60 minutes). For a distinct one-shot
-welcome, append `--preset welcome --apply` instead (20-second ivory, peach-coral, pink, lilac and muted raspberry
+welcome, append `--preset welcome --apply` instead (20-second travelling raspberry rose with peach/coral, blush, lilac, fuchsia and two ivory accents
 melody, then gradual restoration; no repeat). `--allow-off` explicitly includes
 initially off lamps. If Hue hides their remembered brightness, power and color
 can be restored but the hidden level cannot be verified.
 
 The seven spatial voices form a saturated festive garland, with honey/amber and glowing
 ember at the ends, emerald, raspberry, turquoise/ice, garnet and iris/violet
-in between. Each moves gently within its own hue family, and the 840-second
+in between. Each moves gently within its own hue family, and the 180-second
 ensemble repeats seamlessly. Four-second fades start about five seconds apart. Brightness stays
 at 15% or the lamp's minimum, never above 20% or an initially dimmer lit
 level. Participating lights need restorable state and an advertised xy gamut.

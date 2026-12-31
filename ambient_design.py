@@ -8,10 +8,10 @@ FADE_MS = 4000
 BRIGHTNESS = 15.0
 CAP = 20.0
 
-_BEAT = 17.5  # Seconds between successive solo turnarounds.
+_BEAT = 3.75  # Seconds between successive solo turnarounds.
 _WARM = 16 * _BEAT
 _COOL = 12 * _BEAT
-PERIOD = 3 * _WARM  # Also 4 * _COOL: the whole arrangement repeats in 14 min.
+PERIOD = 3 * _WARM  # Also 4 * _COOL: the whole arrangement repeats in 3 min.
 
 # Polar coordinates around D65 in CIE 1976 u'v', not HSV. Each row is
 # (angle A in degrees, radius A, angle B in degrees, radius B).

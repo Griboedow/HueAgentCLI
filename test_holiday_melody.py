@@ -98,7 +98,7 @@ class MelodyTests(unittest.TestCase):
             for t in range(0, int(melody.PERIOD), 5):
                 xy = melody.palette(t, i)
                 self.assertLess(math.dist(xy, melody.palette(t + melody.PERIOD, i)), 1e-12)
-                self.assertLess(math.dist(xy, melody.palette(t + melody.FRAME, i)), .10)
+                self.assertLess(math.dist(xy, melody.palette(t + melody.FRAME, i)), .06)
                 self.assertTrue(0 < xy[0] < 1 and 0 < xy[1] < 1 and sum(xy) < 1)
                 self.assertGreater(math.dist(xy,(.3127,.3290)),.07)
         for i in range(7):
@@ -115,7 +115,16 @@ class MelodyTests(unittest.TestCase):
         self.assertEqual((plan["preset"], plan["duration_seconds"], plan["period_seconds"]), ("welcome",20,None))
         self.assertNotEqual(melody.welcome_palette(10,0),melody.welcome_palette(10,6))
         self.assertNotEqual(melody.welcome_palette(10,0),melody.palette(10,0))
-        self.assertEqual(melody.welcome_palette(30,0),melody.welcome_palette(30,6))
+        for i in range(7):
+            self.assertEqual(melody.welcome_palette(30,i),melody.welcome_palette(15,i))
+        for beat in range(4):
+            colors=[melody.welcome_palette(beat*5,i) for i in range(7)]
+            self.assertEqual(colors.count(melody.bouquet._RASPBERRY),1)
+            self.assertEqual(colors[beat],melody.bouquet._RASPBERRY)
+        for t in range(20):
+            for i in range(7):
+                x,y=melody.welcome_palette(t,i)
+                self.assertTrue(x>0 and y>0 and x+y<1)
         with self.assertRaises(melody.MelodyError):
             self.call("--preset", "welcome", "--minutes", "2")
         actual = self.call("--apply", "--preset", "welcome")

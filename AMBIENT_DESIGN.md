@@ -11,18 +11,18 @@ seconds from the start, not instructions to wait before showing color.
 
 | Position | A -> B | First A | A -> B duration |
 |---:|---|---:|---:|
-| 0 | Honey gold -> lantern amber | 0 | 140 |
-| 1 | Evergreen -> cool emerald | 87.5 | 105 |
-| 2 | Raspberry -> berry pink | 35 | 140 |
-| 3 | Turquoise -> glacier blue | 52.5 | 105 |
-| 4 | Garnet -> scarlet | 70 | 140 |
-| 5 | Iris -> plum violet | 17.5 | 105 |
-| 6 | Tangerine -> glowing ember | 105 | 140 |
+| 0 | Honey gold -> lantern amber | 0 | 30 |
+| 1 | Evergreen -> cool emerald | 18.75 | 22.5 |
+| 2 | Raspberry -> berry pink | 7.5 | 30 |
+| 3 | Turquoise -> glacier blue | 11.25 | 22.5 |
+| 4 | Garnet -> scarlet | 15 | 30 |
+| 5 | Iris -> plum violet | 3.75 | 22.5 |
+| 6 | Tangerine -> glowing ember | 22.5 | 30 |
 
-The four warm voices turn left to right every 35 seconds. The three cool
+The four warm voices turn left to right every 7.5 seconds. The three cool
 voices answer right to left, half a beat later. Just one voice reaches an
-endpoint every 17.5 seconds. A cosine slows into each turn without a cut,
-including across the **840-second** seam (three warm cycles, four cool).
+endpoint every 3.75 seconds. A cosine slows into each turn without a cut,
+including across the **180-second** seam (three warm cycles, four cool).
 Use elapsed time, not frame count.
 
 **Level and pace:** target a steady **15%**, never above **20%** or a lower
@@ -51,10 +51,10 @@ test the Python function for all seven indices, including the wrap.
 
 | Check | Sweep | Suggested limit |
 |---|---:|---:|
-| Largest xy distance between `t` and `t + 840` | 1.3e−15 or less | < 1e−12 |
-| Largest xy step over 5 seconds | 0.01100 | < 0.012 |
+| Largest xy distance between `t` and `t + 180` | 1.3e−15 or less | < 1e−12 |
+| Largest xy step over 5 seconds | 0.05023 | < 0.06 |
 | Closest simultaneous pair in xy | 0.04764 | > 0.045 |
-| Closest point on any 5-second xy fade to D65 | 0.13564 | > 0.13 |
+| Closest point on any 5-second xy fade to D65 | 0.13564 | > 0.10 |
 
 Use Euclidean distances. For the fade check project D65 `(0.3127, 0.3290)`
 onto the segment joining successive targets, clamp the projection to the
