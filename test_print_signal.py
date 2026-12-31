@@ -64,6 +64,16 @@ class DetectionTests(unittest.TestCase):
         x,y=sig.color_xy("000000")
         self.assertTrue(.30 < x < .33 and .31 < y < .35)
 
+    def test_task_mapping_preferred_and_resets(self):
+        ams={"tray_now":"2","ams":[{"id":"0","tray":[{"id":"2","tray_color":"00FF00FF"}]},{"id":"1","tray":[{"id":"3","tray_color":"AABBCCFF"},{"id":"0","tray_color":"FFFFFFFF"}]}]}
+        r=report("RUNNING",layer_num=2,ams=ams,mapping=[259,256,65535])
+        self.assertEqual(bambu.mapped_filament_colors(r),("AABBCC","FFFFFF"))
+        d=sig.Detector(); d.observe(r,T)
+        c=d.observe(report("FINISH"),T+dt.timedelta(seconds=1))
+        self.assertEqual(c.colors,("AABBCC","FFFFFF"))
+        self.assertEqual(bambu.mapped_filament_colors({**r,"mapping":[259,257]}),())
+        self.assertEqual(d.mapped_palette,())
+
     def test_cli_help_entrypoint(self):
         p=subprocess.run([sys.executable,str(pathlib.Path(sig.__file__)),"--help"],capture_output=True,text=True)
         self.assertEqual(p.returncode,0)
@@ -172,6 +182,16 @@ class SignalTests(unittest.TestCase):
         self.assertTrue(all(x["dimming"]["brightness"]<=15 for _,x in wave))
         self.assertTrue(all(sig.snapshot(self.fake.get(i))==originals[i] for i in IDS))
         self.assertEqual(sig.load_json(self.path,None),[])
+
+    def test_eight_colors_second_wave_and_exact_restore(self):
+        self.c=sig.Completion("hash",T,("FF0000","00FF00","0000FF","FF00FF","FFFF00","00FFFF","AABBCC","FFAABB"))
+        originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
+        self.assertEqual(self.run_signal(),"signaled")
+        wave=self.fake.writes[:8]
+        self.assertEqual([i for i,_ in wave],IDS*2)
+        self.assertEqual(len({(v["color"]["xy"]["x"],v["color"]["xy"]["y"]) for _,v in wave}),8)
+        self.assertTrue(all(v["dimming"]["brightness"]<=15 for _,v in wave))
+        self.assertTrue(all(sig.snapshot(self.fake.get(i))==originals[i] for i in IDS))
 
     def test_zero_dim_off_state_suppresses_before_any_writes(self):
         self.fake.items[IDS[-1]]["dimming"]["brightness"]=0

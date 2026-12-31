@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import hue_agent as hue
-from bambu_reports import Printer, ReportSubscriber, job_identity, current_filament_color, ACTIVE, NON_SUCCESS
+from bambu_reports import Printer, ReportSubscriber, job_identity, current_filament_color, mapped_filament_colors, ACTIVE, NON_SUCCESS
 
 UTC = dt.timezone.utc
 MAX_HISTORY = 64
@@ -94,11 +94,13 @@ class Detector:
     seen: set[str] = field(default_factory=set)
     armed: str | None = None
     color_buffer: list[str] = field(default_factory=list)
+    mapped_palette: tuple[str, ...] = ()
     last_active: dt.datetime | None = None
 
     def reset_connection(self):
         self.armed, self.last_active = None, None
         self.color_buffer = []
+        self.mapped_palette = ()
 
     def observe(self, report: dict, now: dt.datetime) -> Completion | None:
         state = report.get("gcode_state")
@@ -109,8 +111,12 @@ class Detector:
                 if identity != self.armed:
                     self.armed = identity
                     self.color_buffer = []
+                    self.mapped_palette = ()
                 self.last_active = now
             if self.armed and identity in {None, self.armed}:
+                if identity == self.armed:
+                    mapped=mapped_filament_colors(report)
+                    if mapped: self.mapped_palette=mapped
                 color = current_filament_color(report)
                 if color and color not in self.color_buffer and len(self.color_buffer) < 8:
                     self.color_buffer.append(color)
@@ -118,6 +124,7 @@ class Detector:
         if state in NON_SUCCESS:
             self.armed, self.last_active = None, None
             self.color_buffer = []
+            self.mapped_palette = ()
             return None
         if state != "FINISH":
             # An unrelated job identity between explicit lifecycle updates
@@ -125,10 +132,12 @@ class Detector:
             if identity and self.armed and identity != self.armed:
                 self.armed, self.last_active = None, None
                 self.color_buffer = []
+                self.mapped_palette = ()
             return None
-        target, last, colors = self.armed, self.last_active, tuple(self.color_buffer)
+        target, last, colors = self.armed, self.last_active, self.mapped_palette or (mapped_filament_colors(report) if identity == self.armed else ()) or tuple(self.color_buffer)
         self.armed, self.last_active = None, None
         self.color_buffer = []
+        self.mapped_palette = ()
         # Explicit terminal report AND same real job identity AND fresh observed
         # active state. A stale FINISH at startup or a failed/cancelled job cannot
         # arm the watcher. Fail closed if identity or error semantics are unknown.
@@ -351,6 +360,9 @@ def recover(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=N
                 continue
             expected=entry.get("expected_observed") or entry["expected"]
             owned=(actual==expected) if "expected_observed" in entry else matches(actual,expected)
+            prior=entry.get("previous_expected")
+            if prior is not None and actual==prior:
+                owned=True
             off_unknown=entry.get("off_hidden_unverified") is True
             intermediate=entry.get("off_intermediate")
             if off_unknown and intermediate and visible_off_matches(actual,intermediate):
@@ -419,32 +431,41 @@ def signal(lights, ids, completion: Completion, journal: Path,
         originals.append((rid,before))
     entries=[]
     try:
-        for index,(rid,before) in enumerate(originals):
+        # Four lamps are reused for a second pass when the job has 5–8 colors.
+        by_id={}
+        count=max(len(originals),min(8,len(completion.colors)))
+        for index in range(count):
+            rid,before=originals[index%len(originals)]
             elapsed=(clock()-completion.observed_at).total_seconds()
             if (not entries and elapsed>5) or elapsed>12 or not allow(clock(),guard=QUIET_GUARD_SEC-8):
                 break
             resource=lights.get(rid)
-            if snapshot(resource)!=before:
-                # Respect manual/Hue automation changes.
-                continue
-            if (not entries and (clock()-completion.observed_at).total_seconds()>5):
-                break
-            desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off)
-            # Save before writing, making even uncertain network outcomes recoverable.
-            entry={"id":rid,"before":before,"expected":desired}
-            if unknown_off_level(before):
-                cached=cached_off_level(level_cache or {},rid,clock())
-                entry.update(off_hidden_unverified=True,restore_payload=restore_command(before,cached))
-            entries.append(entry)
+            actual=snapshot(resource)
+            entry=by_id.get(rid)
+            if entry is None:
+                if index>=len(originals) or actual!=before: continue
+                if not entries and (clock()-completion.observed_at).total_seconds()>5: break
+                desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off)
+                entry={"id":rid,"before":before,"expected":desired}
+                if unknown_off_level(before):
+                    cached=cached_off_level(level_cache or {},rid,clock())
+                    entry.update(off_hidden_unverified=True,restore_payload=restore_command(before,cached))
+                entries.append(entry); by_id[rid]=entry
+            else:
+                prior=entry.get("expected_observed")
+                if prior is None or actual!=prior: continue
+                desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off)
+                entry["previous_expected"]=prior
+                entry["expected"]=desired
+                entry.pop("expected_observed",None)
             atomic_json(journal,entries)
             lights.set(rid,desired)
             sleeper(STEP_SEC)
-            # Tight ownership fingerprint from settled readback, not merely
-            # the command. Do not adopt a differing external change.
             try:
                 settled=snapshot(lights.get(rid))
                 if matches(settled,desired):
-                    entries[-1]["expected_observed"]=settled
+                    entry["expected_observed"]=settled
+                    entry.pop("previous_expected",None)
                     atomic_json(journal,entries)
             except hue.HueError:
                 pass
@@ -491,7 +512,7 @@ def watcher(apply=False):
 
     def update_status(state, extra=None):
         data={"mode":mode,"state":state,"checked_at":utc_now().isoformat(),
-              "armed":bool(detector.armed),"known_color_count":len(detector.color_buffer)}
+              "armed":bool(detector.armed),"known_color_count":len(detector.mapped_palette or detector.color_buffer)}
         if extra:
             data.update(extra)
         atomic_json(status,data)

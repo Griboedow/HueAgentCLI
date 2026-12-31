@@ -114,10 +114,7 @@ empty after a signal. Do not copy these files into Git.
   on-level from a recent on→off pair of local state reads. Hidden-level restoration
   remains unverified and is explicitly labeled as such. Only the latest level
   is kept in memory per target, no status timeline or occupancy inference.
-  Observed AMS active-tray colours
-  on actual printed layers may supply a vivid filament palette with only 5% white mixed in; these are a
-  best-effort indication of material use, not a reconstruction of sliced
-  coordinates. Otherwise the fallback is gentle green and warm white.
+  Prefer the task-level AMS slot mapping and corresponding tray colors, captured during the same print. If unavailable, use observed active-tray colors during printed layers. Use a vivid palette with only 5% white mixed in. One to four colors repeat across four lights; five to eight use a second pass through the same four lights. The palette indicates assigned/observed filaments, not exact extrusion coordinates. Otherwise use gentle green and warm white.
 - Snapshot each lamp's power, dimming and active color mode. A private write-ahead
   restoration journal supports recovery after a crash. Restore only if the
   light still matches our temporary state; if an external user or Hue automation

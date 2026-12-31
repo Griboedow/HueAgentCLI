@@ -258,3 +258,29 @@ def current_filament_color(report: dict) -> str | None:
         return None
     return None
 
+
+
+def mapped_filament_colors(report: dict) -> tuple[str, ...]:
+    """Task-level AMS mapping (BambuStudio DeviceManager.cpp): high byte unit, low byte slot."""
+    mapping=report.get("mapping")
+    if not isinstance(mapping,list) or not 1 <= len(mapping) <= 64:
+        return ()
+    try:
+        slots={}
+        for unit in report.get("ams",{}).get("ams",[]):
+            for tray in unit.get("tray",[]):
+                k=(int(unit["id"]),int(tray["id"]))
+                c=tray.get("tray_color")
+                if isinstance(c,str) and len(c) in (6,8):
+                    c=c[:6].upper(); int(c,16); slots[k]=c
+        colors=[]
+        for v in mapping:
+            if isinstance(v,bool) or not isinstance(v,int) or not 0 <= v <= 65535:
+                return ()
+            if v==65535: continue
+            c=slots.get((v>>8,v&255))
+            if c is None: return ()
+            if c not in colors: colors.append(c)
+        return tuple(colors[:8])
+    except (ValueError,TypeError,KeyError,AttributeError):
+        return ()
