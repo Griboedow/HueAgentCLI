@@ -205,7 +205,7 @@ def matches(actual: dict, expected: dict):
 
 def color_xy(hex_color):
     """Pastel sRGB â†’ CIE xy. White mix deliberately reduces saturation."""
-    rgb = [(int(hex_color[i:i+2],16)/255 * 0.65 + 0.35) for i in (0,2,4)]
+    rgb = [(int(hex_color[i:i+2],16)/255 * 0.95 + 0.05) for i in (0,2,4)]
     linear = [v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4 for v in rgb]
     r,g,b = linear
     X = .4124564*r + .3575761*g + .1804375*b

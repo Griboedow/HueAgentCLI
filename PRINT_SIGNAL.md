@@ -115,7 +115,7 @@ empty after a signal. Do not copy these files into Git.
   remains unverified and is explicitly labeled as such. Only the latest level
   is kept in memory per target, no status timeline or occupancy inference.
   Observed AMS active-tray colours
-  on actual printed layers may supply a muted pastel palette; these are a
+  on actual printed layers may supply a vivid filament palette with only 5% white mixed in; these are a
   best-effort indication of material use, not a reconstruction of sliced
   coordinates. Otherwise the fallback is gentle green and warm white.
 - Snapshot each lamp's power, dimming and active color mode. A private write-ahead

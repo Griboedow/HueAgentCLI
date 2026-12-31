@@ -58,6 +58,12 @@ class FakeLights:
 
 
 class DetectionTests(unittest.TestCase):
+    def test_filament_colors_keep_chroma_and_black_is_finite(self):
+        self.assertGreater(sig.color_xy("FF0000")[0], .60)
+        self.assertGreater(sig.color_xy("00FF00")[1], .58)
+        x,y=sig.color_xy("000000")
+        self.assertTrue(.30 < x < .33 and .31 < y < .35)
+
     def test_cli_help_entrypoint(self):
         p=subprocess.run([sys.executable,str(pathlib.Path(sig.__file__)),"--help"],capture_output=True,text=True)
         self.assertEqual(p.returncode,0)
