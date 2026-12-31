@@ -29,6 +29,7 @@ class Fake:
                        "on": {"on": False}, "dimming": {"brightness": 70, "min_dim_level": 5},
                        "color_temperature": {"mirek": 300, "mirek_schema": {
                            "mirek_minimum": 153, "mirek_maximum": 500}}}],
+            "zone": [],
             "room": [{"id": R, "metadata": {"name": "Study"},
                       "children": [{"rid": DEVICE, "rtype": "device"}],
                       "services": [{"rid": G, "rtype": "grouped_light"}]}],
@@ -117,6 +118,79 @@ class Tests(unittest.TestCase):
         plan = self.cli("set", "--room", "Study", "--off")
         self.assertEqual(plan["target"]["id"], G)
         self.assertEqual(self.client.writes, [])
+
+    def color_lights(self):
+        import copy
+        light=self.client.items["light"][0]
+        light["color"]={"xy":{"x":.3,"y":.3}}
+        second=copy.deepcopy(light)
+        second.update(id=B,metadata={"name":"Shelf"},owner={"rid":S})
+        self.client.items["light"].append(second)
+        self.client.items["grouped_light"][0]["color"]={"xy":{"x":.3,"y":.3}}
+        self.client.items["room"][0]["children"].append({"rid":S,"rtype":"device"})
+
+    def test_exact_native_group_one_write(self):
+        self.color_lights()
+        plan=self.cli("set","--light","Desk","--light","Shelf","--color","FF0000","--brightness","25")
+        self.assertEqual((plan["strategy"],plan["write_count"]),("native_group",1))
+        self.assertEqual(self.client.writes,[])
+        result=self.cli("set","--light","Desk","--light","Shelf","--color","#FF0000","--apply")
+        self.assertEqual(len(self.client.writes),1)
+        self.assertEqual(self.client.writes[0][:2],("grouped_light",G))
+        self.assertGreater(result["requested"]["color"]["xy"]["x"],.6)
+        self.assertNotIn("on",result["requested"])
+        self.assertEqual(len(result["members_after"]),2)
+
+    def test_nonmatching_group_batch_preflight_and_readback(self):
+        self.color_lights()
+        self.client.items["room"][0]["children"].append({"rid":"unknown","rtype":"device"})
+        plan=self.cli("set","--light","Desk","--light","Shelf","--color","00FF00","--on","--apply")
+        self.assertEqual(plan["strategy"],"parallel_lights")
+        self.assertEqual({(k,r) for k,r,p in self.client.writes},{("light",A),("light",B)})
+        self.assertFalse(plan["partial_failure"])
+        self.assertTrue(all(x["observed_after"]["on"]["on"] for x in plan["targets"]))
+        self.client.writes.clear()
+        for selectors in (("Desk","Desk"),("Desk","missing")):
+            with self.assertRaises(hue.HueError):self.cli("set","--light",selectors[0],"--light",selectors[1],"--on","--apply")
+        self.client.items["light"][1].pop("color")
+        with self.assertRaises(hue.HueError):self.cli("set","--light","Desk","--light","Shelf","--color","FF0000","--apply")
+        self.assertEqual(self.client.writes,[])
+
+    def test_partial_batch_failure_never_retries(self):
+        self.color_lights()
+        self.client.items["room"][0]["children"].append({"rid":"unknown","rtype":"device"})
+        update=self.client.update
+        def fail(kind,rid,payload):
+            if rid==B:raise hue.HueError("synthetic uncertain")
+            return update(kind,rid,payload)
+        with patch.object(self.client,"update",side_effect=fail) as m:
+            result=self.cli("set","--light","Desk","--light","Shelf","--brightness","30","--apply")
+            self.assertEqual(m.call_count,2)
+        self.assertTrue(result["partial_failure"])
+        self.assertIn("error",result["targets"][1])
+        self.assertEqual(len(self.client.writes),1)
+
+    def test_zone_create_plan_and_exact_reuse(self):
+        self.color_lights()
+        plan=self.cli("create-zone","--name","Pair","--light","Desk","--light","Shelf")
+        self.assertEqual(plan["mode"],"dry-run")
+        self.assertEqual(plan["member_count"],2)
+        self.assertEqual(self.client.writes,[])
+        group={"id":R,"metadata":{"name":"Pair"},"children":plan["requested"]["children"],
+               "services":[{"rtype":"grouped_light","rid":G}]}
+        self.client.items["zone"]=[group]
+        self.assertEqual(self.cli("create-zone","--name","Pair","--light","Shelf","--light","Desk","--apply")["mode"],"unchanged")
+        with self.assertRaises(hue.HueError):self.cli("create-zone","--name","Pair","--light","Desk","--apply")
+        result=self.cli("set","--zone","Pair","--color","1122AA","--apply")
+        self.assertEqual(result["strategy"],"native_group")
+        self.assertEqual(len(self.client.writes),1)
+
+    def test_color_validate_no_implicit_power(self):
+        self.color_lights()
+        for invalid in ("black","000000","123","ZZZZZZ"):
+            with self.assertRaises(hue.HueError):self.cli("set","--light","Desk","--color",invalid,"--apply")
+        self.assertEqual(self.client.writes,[])
+        self.assertNotIn("on", self.cli("set","--light","Desk","--color","FFFFFF")["requested"])
 
     def test_scene_dry_run_and_explicit_apply(self):
         plan = self.cli("recall", "--scene", "Rest", "--room", "Study")

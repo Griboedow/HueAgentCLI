@@ -57,7 +57,36 @@ python hue_agent.py set --room "Study" --off --apply
 python hue_agent.py recall --scene "Relax" --room "Study" --apply
 ```
 
-Use a full resource ID instead of a name when duplicates exist. Brightness is 1–100%, temperature 2000–6500 K, further limited by the target's advertised capability. A brightness/temperature update alone never implicitly turns a light on. Room temperature is only supported when the Bridge's grouped-light resource advertises that capability. No flashing or entertainment streaming is implemented. Avoid light combinations that cause discomfort (including rapid changes); immediately stop using any uncomfortable feature.
+Use a full resource ID instead of a name when duplicates exist. Brightness is 1â€“100%, temperature 2000â€“6500 K, further limited by the target's advertised capability. A brightness/temperature update alone never implicitly turns a light on. Room temperature is only supported when the Bridge's grouped-light resource advertises that capability. No flashing or entertainment streaming is implemented. Avoid light combinations that cause discomfort (including rapid changes); immediately stop using any uncomfortable feature.
+
+### Bulk color and group control
+
+```powershell
+# One bridge command for an existing room or native Hue zone.
+python hue_agent.py set --room "Study" --color "#D55F82" --brightness 40 --apply
+python hue_agent.py list zones
+python hue_agent.py set --zone "Reading lights" --color "#D55F82" --apply
+
+# Explicit arbitrary collection: exact native room/zone is used automatically
+# if it matches all selected members; otherwise a bounded parallel batch.
+python hue_agent.py set --light "Desk" --light "Shelf" --color "#C04888" --brightness 30 --apply
+
+# Save a recurring collection as a real native Hue zone, without changing
+# lamp state. Preview first; --apply is required for persistent zone creation.
+python hue_agent.py create-zone --name "Reading lights" --light "Desk" --light "Shelf"
+python hue_agent.py create-zone --name "Reading lights" --light "Desk" --light "Shelf" --apply
+```
+
+All selectors are exact names or IDs. Every explicit light is validated before
+any batch write. Color is sRGB hex converted to CIE xy; actual color depends
+on each lamp's gamut (the bridge may clip it). Use `--off` for black. There
+is no implicit power-on. Native grouping sends one grouped-light PUT; arbitrary
+sets without a native group use up to four concurrent PUTs in bounded batches.
+They are **not atomic** or guaranteed physically simultaneous. Each response
+and fresh readback is returned; a partial/uncertain result is flagged and
+never automatically retried. Zone creation is explicit, never implicit, and
+will not replace an existing differently configured zone. See [Hue developer
+guidance](https://developers.meethue.com/explore/support/).
 
 ### Desktop panel
 

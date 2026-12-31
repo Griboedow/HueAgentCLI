@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
+import time
 import hmac
 import hashlib
 import http.client
@@ -197,7 +199,7 @@ class Client:
             conn.close()
 
     def resources(self, kind: str) -> list[dict]:
-        if kind not in {"bridge", "light", "room", "grouped_light", "scene", "motion_area_candidate", "motion_area_configuration"}:
+        if kind not in {"bridge", "light", "room", "zone", "grouped_light", "scene", "motion_area_candidate", "motion_area_configuration"}:
             raise HueError("Unsupported resource type.")
         return self._data(self.request("GET", f"/clip/v2/resource/{kind}"))
 
@@ -293,12 +295,13 @@ def catalog(client: Client, kind: str):
                 "mirek": r.get("color_temperature", {}).get("mirek"),
                 "supports_brightness": "dimming" in r,
                 "supports_color_temperature": "color_temperature" in r,
+                "supports_color": "color" in r,
             } for r in sorted(lights, key=lambda x: (name_of(x).casefold(), x["id"]))
         ]
-    if kind == "rooms":
+    if kind in {"rooms","zones"}:
         groups = {r["id"]: r for r in client.resources("grouped_light")}
         result = []
-        for r in client.resources("room"):
+        for r in client.resources("room" if kind=="rooms" else "zone"):
             group = next((groups.get(s["rid"]) for s in r.get("services", []) if s["rtype"] == "grouped_light"), None)
             result.append({
                 "id": r["id"], "name": name_of(r),
@@ -352,7 +355,22 @@ def target(client: Client, light: str | None, room: str | None):
     return "grouped_light", group, name_of(r)
 
 
-def build_payload(r: dict, on: bool | None, brightness: float | None, kelvin: int | None):
+def rgb_xy(value: str):
+    """Convert explicit sRGB hex to chromaticity; black is not a color command."""
+    if not isinstance(value,str) or not re.fullmatch(r"#?[0-9a-fA-F]{6}",value):
+        raise HueError("Color must be a six-digit RGB hex value.")
+    value=value.lstrip("#")
+    channels=[int(value[i:i+2],16)/255 for i in (0,2,4)]
+    red,green,blue=[v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in channels]
+    X=.4124564*red+.3575761*green+.1804375*blue
+    Y=.2126729*red+.7151522*green+.0721750*blue
+    Z=.0193339*red+.1191920*green+.9503041*blue
+    total=X+Y+Z
+    if total<=0:raise HueError("Black is not light chromaticity; use --off.")
+    return {"x":round(X/total,6),"y":round(Y/total,6)}
+
+
+def build_payload(r: dict, on: bool | None, brightness: float | None, kelvin: int | None, color=None):
     payload = {}
     if on is not None:
         if "on" not in r:
@@ -373,8 +391,12 @@ def build_payload(r: dict, on: bool | None, brightness: float | None, kelvin: in
         if not schema.get("mirek_minimum", 153) <= mirek <= schema.get("mirek_maximum", 500):
             raise HueError("Requested temperature is outside the target's advertised range.")
         payload["color_temperature"] = {"mirek": mirek}
+    if color is not None:
+        if kelvin is not None:raise HueError("Choose color or color temperature, not both.")
+        if "color" not in r:raise HueError("Target does not advertise color support.")
+        payload["color"]={"xy":rgb_xy(color)}
     if not payload:
-        raise HueError("Specify at least one of --on, --off, --brightness or --kelvin.")
+        raise HueError("Specify at least one of --on, --off, --brightness, --kelvin or --color.")
     return payload
 
 
@@ -382,19 +404,147 @@ def state_for(r: dict, payload: dict):
     return {key: r.get(key) for key in payload}
 
 
+def zone_resources(client):
+    try:return client.resources("zone")
+    except HueError as exc:
+        if str(exc)=="Bridge returned HTTP 404.":return []
+        raise
+
+
+def members(group,lights):
+    """Resolve every child or refuse to use a potentially overbroad group."""
+    found=set()
+    for ref in group.get("children",[]):
+        rid=ref.get("rid")
+        if ref.get("rtype")=="light":
+            match=[l for l in lights if l.get("id")==rid]
+        elif ref.get("rtype")=="device":
+            match=[l for l in lights if l.get("owner",{}).get("rid")==rid]
+        else:return None
+        if not match:return None
+        found.update(l["id"] for l in match)
+    return found
+
+
+def select_many(lights,selectors):
+    if not selectors or len(selectors)>64:
+        raise HueError("Select between one and 64 explicit lights.")
+    selected=[pick(lights,x,"light") for x in selectors]
+    if len({l["id"] for l in selected})!=len(selected):
+        raise HueError("Duplicate light selectors; no command sent.")
+    return selected
+
+
+def group_resource(group,groups):
+    ids=[s.get("rid") for s in group.get("services",[]) if s.get("rtype")=="grouped_light"]
+    if len(ids)!=1:raise HueError("Group has no unique grouped-light resource.")
+    resource=pick(groups,ids[0],"grouped light")
+    if resource.get("owner") and resource["owner"].get("rid")!=group["id"]:
+        raise HueError("Grouped-light owner does not match the requested group.")
+    return resource
+
+
+def native_group(client,selected,lights):
+    wanted={r["id"] for r in selected}
+    for owner in client.resources("room")+zone_resources(client):
+        if members(owner,lights)==wanted:
+            try:return owner,group_resource(owner,client.resources("grouped_light"))
+            except HueError:continue # no exact controllable native group; safe batch fallback
+    return None
+
+
 def plan_set(client: Client, args):
-    kind, resource, name = target(client, args.light, args.room)
-    payload = build_payload(resource, args.power, args.brightness, args.kelvin)
-    plan = {
-        "mode": "apply" if args.apply else "dry-run",
-        "target": {"type": kind, "id": resource["id"], "name": name},
-        "before": state_for(resource, payload), "requested": payload,
-    }
+    selectors=args.light
+    if isinstance(selectors,str):selectors=[selectors] # existing GUI
+    color=getattr(args,"color",None)
+    zone=getattr(args,"zone",None)
+    power,brightness,kelvin=args.power,args.brightness,args.kelvin
+    selected=None
+    if selectors:
+        lights=client.resources("light")
+        selected=select_many(lights,selectors)
+        for l in selected:build_payload(l,power,brightness,kelvin,color)
+        if len(selected)==1:
+            kind,resource,name="light",selected[0],name_of(selected[0])
+        else:
+            native=native_group(client,selected,lights)
+            if native:
+                kind,resource,name="grouped_light",native[1],name_of(native[0])
+                try:build_payload(resource,power,brightness,kelvin,color)
+                except HueError:return plan_batch(client,selected,args,color)
+            else:return plan_batch(client,selected,args,color)
+    elif zone or args.room:
+        group=pick(zone_resources(client) if zone else client.resources("room"),zone or args.room,"zone" if zone else "room")
+        kind,resource,name="grouped_light",group_resource(group,client.resources("grouped_light")),name_of(group)
+        if color is not None or zone:
+            lights=client.resources("light")
+            ids=members(group,lights)
+            if not ids:raise HueError("Cannot verify exact group membership.")
+            selected=[l for l in lights if l["id"] in ids]
+            for l in selected:build_payload(l,power,brightness,kelvin,color)
+    else:raise HueError("Select explicit lights, room or zone.")
+    payload=build_payload(resource,power,brightness,kelvin,color)
+    plan={"mode":"apply" if args.apply else "dry-run","target":{"type":kind,"id":resource["id"],"name":name},
+          "strategy":"native_group" if kind=="grouped_light" else "single_light","write_count":1,
+          "before":state_for(resource,payload),"requested":payload}
+    if selected and kind=="grouped_light":
+        plan["members"]=[{"id":l["id"],"name":name_of(l)} for l in selected]
     if args.apply:
-        plan["acknowledged"] = client.update(kind, resource["id"], payload)
-        # Bridge acceptance is not physical confirmation: do a fresh observed read.
-        after = pick(client.resources(kind), resource["id"], kind)
-        plan["observed_after"] = state_for(after, payload)
+        plan["acknowledged"]=client.update(kind,resource["id"],payload)
+        after=pick(client.resources(kind),resource["id"],kind)
+        plan["observed_after"]=state_for(after,payload)
+        if selected and kind=="grouped_light":
+            after_lights={r["id"]:r for r in client.resources("light")}
+            plan["members_after"]=[{"id":l["id"],"state":state_for(after_lights[l["id"]],payload) if l["id"] in after_lights else None} for l in selected]
+    return plan
+
+
+def plan_batch(client,selected,args,color):
+    entries=[{"id":l["id"],"name":name_of(l),"requested":build_payload(l,args.power,args.brightness,args.kelvin,color)} for l in selected]
+    for e,l in zip(entries,selected):e["before"]=state_for(l,e["requested"])
+    plan={"mode":"apply" if args.apply else "dry-run","strategy":"parallel_lights","write_count":len(entries),
+          "targets":entries,"atomic":False}
+    if not args.apply:return plan
+    # Up to four simultaneous requests; bounded batches to respect bridge limits.
+    # All selectors and payloads have been validated before the first write.
+    def send(entry):
+        try:return {"acknowledged":client.update("light",entry["id"],entry["requested"])}
+        except (HueError,OSError,ValueError,TypeError,KeyError):
+            return {"error":"Update failed or outcome uncertain; inspect readback before retry."}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for i in range(0,len(entries),8):
+            if i:time.sleep(1)
+            part=entries[i:i+8]
+            for e,outcome in zip(part,pool.map(send,part)):e.update(outcome)
+    try:after={r["id"]:r for r in client.resources("light")}
+    except HueError:after={}
+    for e in entries:e["observed_after"]=state_for(after[e["id"]],e["requested"]) if e["id"] in after else None
+    plan["partial_failure"]=any("error" in e or e["observed_after"] is None for e in entries)
+    return plan
+
+
+def plan_zone(client,args):
+    """Explicitly create a persistent native Hue zone; never alter light state."""
+    name=args.name.strip()
+    if not 1<=len(name)<=32 or any(ord(x)<32 for x in name):
+        raise HueError("Zone name must contain 1..32 printable characters.")
+    lights=client.resources("light")
+    selected=select_many(lights,args.light)
+    existing=zone_resources(client)
+    exact=[z for z in existing if name_of(z).casefold()==name.casefold()]
+    if exact:
+        if len(exact)!=1 or members(exact[0],lights)!={l["id"] for l in selected}:
+            raise HueError("Zone name already exists with different membership; no changes made.")
+        return {"mode":"unchanged","zone":{"id":exact[0]["id"],"name":name_of(exact[0])},"member_count":len(selected)}
+    body={"metadata":{"name":name,"archetype":"other"},"children":[{"rid":l["id"],"rtype":"light"} for l in selected]}
+    plan={"mode":"apply" if args.apply else "dry-run","requested":body,"member_count":len(selected)}
+    if args.apply:
+        plan["acknowledged"]=client._data(client.request("POST","/clip/v2/resource/zone",body))
+        zone=pick(zone_resources(client),name,"zone")
+        if members(zone,lights)!={l["id"] for l in selected}:
+            raise HueError("Zone created but membership unverified. Inspect zones before retry.")
+        plan["zone"]={"id":zone["id"],"name":name_of(zone)}
+        plan["grouped_light"]=group_resource(zone,client.resources("grouped_light"))["id"]
     return plan
 
 
@@ -423,19 +573,28 @@ def parser():
             s.add_argument("--replace", action="store_true", help="Replace existing configuration")
     sub.add_parser("status", help="Read-only bridge status & counts")
     s = sub.add_parser("list", help="Read-only named resources")
-    s.add_argument("kind", choices=("lights", "rooms", "scenes", "motion-areas"))
-    s = sub.add_parser("set", help="Plan or apply one explicit light/room change")
+    s.add_argument("kind", choices=("lights", "rooms", "zones", "scenes", "motion-areas"))
+    s = sub.add_parser("set", help="Plan or apply one group or explicit collection of lights")
     dest = s.add_mutually_exclusive_group(required=True)
-    dest.add_argument("--light")
+    dest.add_argument("--light",action="append",help="Repeat for an arbitrary set of lights")
     dest.add_argument("--room")
+    dest.add_argument("--zone", "--group", dest="zone")
     state = s.add_mutually_exclusive_group()
     state.add_argument("--on", dest="power", action="store_const", const=True)
     state.add_argument("--off", dest="power", action="store_const", const=False)
     s.add_argument("--brightness", type=float)
-    s.add_argument("--kelvin", type=int)
+    colors=s.add_mutually_exclusive_group()
+    colors.add_argument("--kelvin", type=int)
+    colors.add_argument("--color", help="Six-digit RGB hex color, e.g. #CC4466")
     mode = s.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
+    s=sub.add_parser("create-zone",help="Create a named native group, explicit apply only")
+    s.add_argument("--name",required=True)
+    s.add_argument("--light",action="append",required=True)
+    mode=s.add_mutually_exclusive_group()
+    mode.add_argument("--apply",action="store_true")
+    mode.add_argument("--dry-run",action="store_true")
     s = sub.add_parser("recall", help="Plan or recall one existing scene")
     s.add_argument("--scene", required=True)
     s.add_argument("--room")
@@ -467,6 +626,8 @@ def run(args, client: Client | None = None):
         return catalog(client, args.kind)
     if args.command == "set":
         return plan_set(client, args)
+    if args.command == "create-zone":
+        return plan_zone(client,args)
     if args.command == "recall":
         return plan_scene(client, args)
     raise HueError("Unknown command.")
@@ -476,7 +637,7 @@ def main(argv=None):
     try:
         result = run(parser().parse_args(argv))
         print(json.dumps(result, ensure_ascii=True, indent=2, allow_nan=False))
-        return 0
+        return int(isinstance(result,dict) and bool(result.get("partial_failure")))
     except HueError as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=True), file=sys.stderr)
         return 1
