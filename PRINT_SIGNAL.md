@@ -101,9 +101,10 @@ empty after a signal. Do not copy these files into Git.
   and checks that the actual completion is fresh. On Windows without an
   IANA timezone database, it validates the Prague Windows timezone setting;
   if it cannot verify Prague time, it suppresses the signal.
-- One gentle sequential wave through the configured four lights, roughly 6-8
-  seconds with gradual transitions. No strobe. Temporary brightness at most
-  15%, and never above the existing on lamp's level. If a lamp's minimum level
+- One gentle sequential wave through the configured four lights. Each filament
+  color becomes a traveling accent (at most 15%) while the previous note
+  fades to a colored trail (about 3% or lower). No strobe or pre-lighting unused
+  lamps; never above the existing on lamp's level. If a lamp's minimum level
   prevents this, the operation fails safely. If a switched-off lamp reports
   0 brightness, its hidden retained level may be unobservable; strict default
   suppresses the signal rather than invent a restoration value. If and only if

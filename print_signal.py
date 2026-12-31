@@ -29,6 +29,7 @@ UTC = dt.timezone.utc
 MAX_HISTORY = 64
 MAX_BRIGHTNESS = 15.0
 OFF_CUE_LEVEL = 15.0
+TRAIL_LEVEL = 3.0
 TRANSITION_MS = 500
 STEP_SEC = 0.6
 QUIET_GUARD_SEC = 30
@@ -103,9 +104,26 @@ def marker(directory, filename):
 
 
 def marker_remove(directory, filename, token):
+    """Owner-only cleanup, tolerate a short Windows reader sharing race."""
     path=directory/filename
-    if marker(directory,filename).get("token")==token:
-        path.unlink(missing_ok=True)
+    for attempt in range(6):
+        # Ownership is rechecked after every failed unlink. A replacement token
+        # must never be treated as ours, even if it appeared during retry.
+        try:
+            current=load_json(path,{})
+            if not isinstance(current,dict) or current.get("token")!=token:
+                return False
+            path.unlink(missing_ok=True)
+            return True
+        except ValueError:
+            return False
+        except PermissionError as exc:
+            if getattr(exc,"winerror",None)!=32:
+                raise
+            if attempt==5:
+                return False
+            time.sleep(.025*(attempt+1))
+    return False
 
 
 def active_ambient(directory, now):
@@ -318,7 +336,7 @@ def unknown_off_level(before):
     return not before["on"]["on"] and before["dimming"]["brightness"] <= 0
 
 
-def wave_payload(resource: dict, before: dict, index: int, colors: tuple[str, ...], *, allow_off=False):
+def wave_payload(resource: dict, before: dict, index: int, colors: tuple[str, ...], *, allow_off=False, accent=True):
     if unknown_off_level(before):
         if not allow_off:
             raise hue.HueError("Off light has no restorable remembered brightness.")
@@ -328,6 +346,9 @@ def wave_payload(resource: dict, before: dict, index: int, colors: tuple[str, ..
     minimum = resource.get("dimming", {}).get("min_dim_level") or 1
     if level < minimum:
         raise hue.HueError("Target's minimum level exceeds the soft signal limit.")
+    if not accent:
+        # A low colored trail, never brighter than the accent or prior level.
+        level = min(level, max(minimum, min(TRAIL_LEVEL, level * .2)))
     result = {"on": {"on": True}, "dimming": {"brightness": level}}
     if "color" in resource and resource["color"].get("gamut"):
         palette = colors if colors else ("6BCB83", "FFD6A0")
@@ -573,48 +594,90 @@ def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allo
             return "suppressed_unrestorable"
         originals.append((rid,before))
     entries=[]
+    by_id={}
+    active=None
+
+    def in_window():
+        elapsed=(clock()-completion.observed_at).total_seconds()
+        return (entries or elapsed<=start_age) and elapsed<=total_age and allow(clock(),guard=QUIET_GUARD_SEC-8)
+
+    def write_note(index, accent):
+        rid,before=originals[index%len(originals)]
+        if not in_window():return None
+        resource=lights.get(rid)
+        actual=snapshot(resource)
+        entry=by_id.get(rid)
+        if entry is None:
+            if not accent or index>=len(originals) or actual!=before: return None
+            if not entries and (clock()-completion.observed_at).total_seconds()>start_age:return None
+            desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off)
+            if not in_window():return None
+            entry={"id":rid,"before":before,"expected":desired}
+            if unknown_off_level(before):
+                cached=cached_off_level(level_cache or {},rid,clock())
+                entry.update(off_hidden_unverified=True,restore_payload=restore_command(before,cached))
+            entries.append(entry); by_id[rid]=entry
+        else:
+            prior=entry.get("expected_observed")
+            if prior is None or actual!=prior:return None
+            desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off,accent=accent)
+            if not in_window():return None
+            # Both previous and new fingerprints survive a lost replacement PUT.
+            # Never claim ownership of a mismatching/manual state.
+            entry["previous_expected"]=prior
+            entry["expected"]=desired
+            entry.pop("expected_observed",None)
+        atomic_json(journal,entries)
+        lights.set(rid,desired)
+        return entry
+
+    def confirm(issued):
+        if not issued:return
+        # Trail and new accent are written together before a single fade/settle,
+        # so a 5-8 color job does not need twice the original wave duration.
+        sleeper(STEP_SEC)
+        unsettled=list(issued)
+        for attempt in range(4):
+            for entry in list(unsettled):
+                try:
+                    settled=snapshot(lights.get(entry["id"]))
+                    if matches(settled,entry["expected"]):
+                        entry["expected_observed"]=settled
+                        entry.pop("previous_expected",None)
+                        atomic_json(journal,entries)
+                        unsettled.remove(entry)
+                except hue.HueError:
+                    pass
+            if not unsettled or attempt==3:break
+            sleeper(.15)
+
     try:
-        # Four lamps are reused for a second pass when the job has 5–8 colors.
-        by_id={}
         count=max(len(originals),min(8,len(completion.colors)))
         for index in range(count):
-            rid,before=originals[index%len(originals)]
-            elapsed=(clock()-completion.observed_at).total_seconds()
-            if (not entries and elapsed>start_age) or elapsed>total_age or not allow(clock(),guard=QUIET_GUARD_SEC-8):
-                break
-            resource=lights.get(rid)
-            actual=snapshot(resource)
-            entry=by_id.get(rid)
-            if entry is None:
-                if index>=len(originals) or actual!=before: continue
-                if not entries and (clock()-completion.observed_at).total_seconds()>start_age: break
-                desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off)
-                entry={"id":rid,"before":before,"expected":desired}
-                if unknown_off_level(before):
-                    cached=cached_off_level(level_cache or {},rid,clock())
-                    entry.update(off_hidden_unverified=True,restore_payload=restore_command(before,cached))
-                entries.append(entry); by_id[rid]=entry
-            else:
-                prior=entry.get("expected_observed")
-                if prior is None or actual!=prior: continue
-                desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off)
-                entry["previous_expected"]=prior
-                entry["expected"]=desired
-                entry.pop("expected_observed",None)
-            atomic_json(journal,entries)
-            lights.set(rid,desired)
-            sleeper(STEP_SEC)
-            try:
-                settled=snapshot(lights.get(rid))
-                if matches(settled,desired):
-                    entry["expected_observed"]=settled
-                    entry.pop("previous_expected",None)
-                    atomic_json(journal,entries)
-            except hue.HueError:
-                pass
-        sleeper(0.65)
+            if not in_window():break
+            issued=[]
+            if active is not None:
+                trail=write_note(active,False)
+                if trail is not None:issued.append(trail)
+                active=None
+            note=write_note(index,True)
+            if note is not None:
+                active=index
+                issued.append(note)
+            confirm(issued)
+        # The last accent is given a little hold and then decays naturally too.
+        # No new temporary write is initiated past the normal quiet/event guard.
+        sleeper(.45)
+        if active is not None and in_window():
+            trail=write_note(active,False)
+            confirm([trail] if trail is not None else [])
     finally:
         outcome={}
+        # A transport error between the paired writes can leave a fade in flight.
+        # Wait its normal duration before conditional recovery; never assume it
+        # reached either requested state if the readback disagrees.
+        if any("expected_observed" not in entry for entry in entries):
+            sleeper(STEP_SEC)
         remaining=recover_locked(lights,journal,ids,sleeper=sleeper,outcome=outcome,verified_states=handoff_receipt)
     if remaining:
         return "restore_pending"

@@ -97,3 +97,5 @@ The default tests use fake resources or isolated temporary configuration. They d
 ## Optional Bambu print-completion wave
 
 See [PRINT_SIGNAL.md](PRINT_SIGNAL.md) for a separate, opt-in, read-only printer watcher and a slow four-light signal during Prague daytime hours.
+
+- [Island Bell](ISLAND_BELL.md): short or looping rhythmic light-only effect on four configured lamps.

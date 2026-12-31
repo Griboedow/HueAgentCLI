@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import bambu_reports as bambu
 import hue_agent as hue
@@ -178,10 +179,14 @@ class SignalTests(unittest.TestCase):
         originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
         self.assertEqual(self.run_signal(),"signaled")
         self.assertEqual({i for i,_ in self.fake.writes},set(IDS))
-        wave=self.fake.writes[:4]
-        self.assertEqual([i for i,_ in wave],IDS)
+        wave=self.fake.writes[:8]
+        self.assertEqual([i for i,_ in wave], [rid for rid in IDS for _ in range(2)])
         self.assertAlmostEqual(wave[0][1]["dimming"]["brightness"],12)
         self.assertTrue(all(x["dimming"]["brightness"]<=15 for _,x in wave))
+        self.assertAlmostEqual(wave[1][1]["dimming"]["brightness"],2.4)
+        for i in range(0,8,2):
+            self.assertEqual(wave[i][1]["color"],wave[i+1][1]["color"])
+            self.assertLessEqual(wave[i+1][1]["dimming"]["brightness"],3)
         self.assertTrue(all(sig.snapshot(self.fake.get(i))==originals[i] for i in IDS))
         self.assertEqual(sig.load_json(self.path,None),[])
 
@@ -189,11 +194,36 @@ class SignalTests(unittest.TestCase):
         self.c=sig.Completion("hash",T,("FF0000","00FF00","0000FF","FF00FF","FFFF00","00FFFF","AABBCC","FFAABB"))
         originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
         self.assertEqual(self.run_signal(),"signaled")
-        wave=self.fake.writes[:8]
-        self.assertEqual([i for i,_ in wave],IDS*2)
-        self.assertEqual(len({(v["color"]["xy"]["x"],v["color"]["xy"]["y"]) for _,v in wave}),8)
+        wave=self.fake.writes[:16]
+        self.assertEqual([i for i,_ in wave], [rid for rid in IDS*2 for _ in range(2)])
+        self.assertEqual(len({(v["color"]["xy"]["x"],v["color"]["xy"]["y"]) for _,v in wave[::2]}),8)
         self.assertTrue(all(v["dimming"]["brightness"]<=15 for _,v in wave))
+        for accent,trail in zip(wave[::2],wave[1::2]):
+            self.assertEqual(accent[0],trail[0])
+            self.assertEqual(accent[1]["color"],trail[1]["color"])
+            self.assertEqual(accent[1]["dimming"]["brightness"],15)
+            self.assertEqual(trail[1]["dimming"]["brightness"],3)
         self.assertTrue(all(sig.snapshot(self.fake.get(i))==originals[i] for i in IDS))
+
+    def test_dim_original_limits_both_accent_and_trail(self):
+        self.fake.items[IDS[0]]["on"]["on"]=True
+        self.fake.items[IDS[0]]["dimming"]["brightness"]=2
+        self.assertEqual(self.run_signal(),"signaled")
+        first=[v for rid,v in self.fake.writes if rid==IDS[0]]
+        self.assertEqual([v["dimming"]["brightness"] for v in first],[2,1,2])
+
+    def test_fade_order_pairs_before_single_settle(self):
+        counts=[]
+        self.assertEqual(self.run_signal(sleeper=lambda _:counts.append(len(self.fake.writes))),"signaled")
+        # One initial accent, then decay+accent on each beat, final decay.
+        self.assertEqual(counts[:6],[1,3,5,7,7,8])
+
+    def test_quiet_guard_stops_new_trails_and_restores(self):
+        originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
+        allowed=lambda *args,**kw:len(self.fake.writes)<1
+        self.assertEqual(self.run_signal(allow=allowed),"signaled")
+        self.assertEqual(sum(v["on"]["on"] for rid,v in self.fake.writes),1)
+        self.assertEqual({i:sig.snapshot(self.fake.get(i)) for i in IDS},originals)
 
     def test_zero_dim_off_state_suppresses_before_any_writes(self):
         self.fake.items[IDS[-1]]["dimming"]["brightness"]=0
@@ -204,8 +234,8 @@ class SignalTests(unittest.TestCase):
         for rid in IDS:self.fake.items[rid]["dimming"]["brightness"]=0
         originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
         self.assertEqual(self.run_signal(allow_off=True),"off_restored_hidden_level_unverified")
-        self.assertEqual([x["dimming"]["brightness"] for _,x in self.fake.writes[:4]],[15]*4)
-        self.assertTrue(all("dimming" not in x for _,x in self.fake.writes[4:]))
+        self.assertEqual([x["dimming"]["brightness"] for _,x in self.fake.writes[:8]],[15,3]*4)
+        self.assertTrue(all("dimming" not in x for _,x in self.fake.writes[8:]))
         self.assertTrue(all(sig.visible_off_matches(sig.snapshot(self.fake.get(i)),originals[i]) for i in IDS))
         self.assertEqual(sig.load_json(self.path,None),[])
 
@@ -261,6 +291,18 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(sig.snapshot(self.fake.get(IDS[0])),original)
         self.assertTrue(all(rid==IDS[0] for rid,_ in self.fake.writes))
 
+    def test_failed_decay_put_restores_original(self):
+        originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
+        calls=0
+        def fail_second_write(_):
+            nonlocal calls
+            calls+=1
+            if calls==1:self.fake.fail_once=True
+        with self.assertRaises(hue.HueError):self.run_signal(sleeper=fail_second_write)
+        self.assertEqual({i:sig.snapshot(self.fake.get(i)) for i in IDS},originals)
+        self.assertEqual(sig.load_json(self.path,None),[])
+        self.assertTrue(all(rid==IDS[0] for rid,_ in self.fake.writes))
+
     def test_dynamic_external_change_never_overwritten(self):
         self.fake.items[IDS[0]]["effects"]["status"]="candle"
         with self.assertRaises(hue.HueError):
@@ -276,6 +318,45 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(sig.recover(self.fake,self.path,IDS,sleeper=lambda _:None),0)
         self.assertEqual(sig.snapshot(self.fake.get(IDS[0])),before)
         self.assertEqual(sig.load_json(self.path,None),[])
+
+    def test_marker_cleanup_retries_sharing_violation(self):
+        base=self.path.parent; marker=base/"request.json"
+        sig.atomic_json(marker,{"token":"old"})
+        original=pathlib.Path.unlink
+        calls=[]
+        def unlink(path,**kwargs):
+            calls.append(path)
+            if len(calls)==1:
+                exc=PermissionError("sharing violation");exc.winerror=32;raise exc
+            return original(path,**kwargs)
+        with patch.object(pathlib.Path,"unlink",unlink),patch.object(sig.time,"sleep"):
+            self.assertTrue(sig.marker_remove(base,marker.name,"old"))
+        self.assertFalse(marker.exists());self.assertEqual(len(calls),2)
+
+    def test_marker_cleanup_bounded_sharing_failure(self):
+        base=self.path.parent; marker=base/"request.json"
+        sig.atomic_json(marker,{"token":"old"})
+        calls=[]
+        def unlink(path,**kwargs):
+            calls.append(path)
+            exc=PermissionError("sharing violation");exc.winerror=32;raise exc
+        with patch.object(pathlib.Path,"unlink",unlink),patch.object(sig.time,"sleep"):
+            self.assertFalse(sig.marker_remove(base,marker.name,"old"))
+        self.assertEqual(len(calls),6)
+        self.assertEqual(sig.marker(base,marker.name),{"token":"old"})
+
+    def test_marker_cleanup_rechecks_replaced_token(self):
+        base=self.path.parent; marker=base/"request.json"
+        sig.atomic_json(marker,{"token":"old"})
+        calls=[]
+        def unlink(path,**kwargs):
+            calls.append(path)
+            sig.atomic_json(marker,{"token":"new"})
+            exc=PermissionError("sharing violation");exc.winerror=32;raise exc
+        with patch.object(pathlib.Path,"unlink",unlink),patch.object(sig.time,"sleep"):
+            self.assertFalse(sig.marker_remove(base,marker.name,"old"))
+        self.assertEqual(sig.marker(base,marker.name),{"token":"new"})
+        self.assertEqual(len(calls),1)
 
     def test_recovery_rejects_unapproved_lamp(self):
         sig.atomic_json(self.path,[{"id":"not-selected","before":{},"expected":{}}])
