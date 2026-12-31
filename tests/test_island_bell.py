@@ -1,7 +1,7 @@
 import datetime as dt, json, pathlib, tempfile, unittest
-import island_bell as bell
-import print_signal as sig
-from test_print_signal import FakeLights, IDS
+from hue_agent_cli.effects import island_bell as bell
+from hue_agent_cli.printer import print_signal as sig
+from .test_print_signal import FakeLights, IDS
 
 class Clock:
     def __init__(self):self.t=0

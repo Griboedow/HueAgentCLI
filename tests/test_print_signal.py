@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import bambu_reports as bambu
-import hue_agent as hue
-import print_signal as sig
+from hue_agent_cli.printer import bambu_reports as bambu
+from hue_agent_cli import hue_agent as hue
+from hue_agent_cli.printer import print_signal as sig
 
 T=dt.datetime(2027,1,1,11,0,tzinfo=dt.timezone.utc)
 IDS=[f"00000000-0000-4000-8000-00000000000{i}" for i in range(1,5)]
@@ -78,7 +78,7 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(d.mapped_palette,())
 
     def test_cli_help_entrypoint(self):
-        p=subprocess.run([sys.executable,str(pathlib.Path(sig.__file__)),"--help"],capture_output=True,text=True)
+        p=subprocess.run([sys.executable,str(pathlib.Path(__file__).resolve().parents[1] / "print_signal.py"),"--help"],capture_output=True,text=True)
         self.assertEqual(p.returncode,0)
         self.assertIn("--apply",p.stdout)
 

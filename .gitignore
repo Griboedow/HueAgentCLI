@@ -19,3 +19,6 @@ bridge.json
 *.lock
 *.pid
 *.tmp
+
+# Temporary compatibility copy for an already-running pre-layout watcher.
+/hue-roots.pem

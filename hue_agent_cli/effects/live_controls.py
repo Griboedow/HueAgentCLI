@@ -10,8 +10,8 @@ import math
 import os
 import time
 
-import hue_agent as hue
-import print_signal as sig
+from .. import hue_agent as hue
+from ..printer import print_signal as sig
 
 FILE="hue-live-control.json"
 LOCK="hue-live-control.lock"

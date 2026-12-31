@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
-import hue_agent as hue
+from hue_agent_cli import hue_agent as hue
 
 A = "12345678-0000-4000-8000-0123456789ab"
 B = "12345678-0000-4000-8000-0123456789ac"
@@ -237,7 +237,7 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, LOCALAPPDATA=tmp, XDG_CONFIG_HOME=tmp)
             env.pop("HUE_APP_KEY", None)
-            p = subprocess.run([sys.executable, str(Path(hue.__file__)), "status"],
+            p = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "hue_agent.py"), "status"],
                                capture_output=True, text=True, env=env)
             self.assertEqual(p.returncode, 1)
             self.assertIn("No bridge configured", json.loads(p.stderr)["error"])

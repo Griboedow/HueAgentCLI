@@ -9,9 +9,9 @@ import threading
 import time
 from unittest.mock import patch
 
-import holiday_melody as melody
-import hue_agent as hue
-import print_signal as sig
+from hue_agent_cli.effects import holiday_melody as melody
+from hue_agent_cli import hue_agent as hue
+from hue_agent_cli.printer import print_signal as sig
 
 
 IDS = [f"10000000-0000-4000-8000-{i:012d}" for i in range(8)]
@@ -473,7 +473,7 @@ class MelodyTests(unittest.TestCase):
         with sig.effect_lock(self.base) as acquired:
             self.assertTrue(acquired)
             sig.mark_history(history, [], completion, "committed")
-            self.assertEqual(sig.signal(None, IDS[:4], completion, printer), "suppressed_busy")
+            self.assertEqual(sig.signal(None, IDS[:4], completion, printer, allow=lambda *a, **k: True), "suppressed_busy")
             self.assertEqual(sig.recover(None, printer, IDS[:4]), 1)
             for mode in ("--apply", "--recover"):
                 with self.assertRaises(melody.MelodyError):
