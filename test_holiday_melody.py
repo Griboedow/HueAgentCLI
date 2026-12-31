@@ -58,8 +58,8 @@ class Bridge:
         journal = sig.load_json(self.base / sig.HOLIDAY_JOURNAL, [])
         entry = next(e for e in journal if e["id"] == rid)
         duration = payload["dynamics"]["duration"]
-        assert duration in (melody.score.FADE_MS,melody.RESTORE_MS)
-        if duration == melody.score.FADE_MS:
+        assert 350<=duration<=melody.RESTORE_MS
+        if duration != melody.RESTORE_MS:
             assert entry["expected"] == {k: v for k, v in payload.items() if k != "dynamics"}
         self.ready[rid] = self.now + duration / 1000
         self.writes.append((rid, copy.deepcopy(payload)))
@@ -70,7 +70,7 @@ class Bridge:
         item["dimming"].update(payload.get("dimming", {"brightness": 0}))
         if "color" in payload:
             xy = copy.deepcopy(payload["color"]["xy"])
-            if duration == melody.score.FADE_MS:
+            if duration != melody.RESTORE_MS:
                 xy["x"] += .001  # Bridge quantization is not a manual edit.
             item["color"]["xy"] = xy
             item["color_temperature"]["mirek_valid"] = False
@@ -264,6 +264,75 @@ class MelodyTests(unittest.TestCase):
         self.assertEqual(result["verified"],7)
         self.assertTrue(seen and seen[0].get("preset")=="welcome")
         self.assertFalse(sig.marker(self.base,sig.AMBIENT_SESSION))
+
+    def test_live_adjustment_applies_at_next_beat_no_restart(self):
+        baseline=[sig.snapshot(v) for v in self.items.values()]
+        state=[]
+        def adjust_once(seconds):
+            self.bridge.sleep(seconds)
+            if not state:
+                before=melody.run(melody.parser().parse_args(["--status"]),base=self.base)
+                self.assertTrue(before["supports_live_adjustment"])
+                result=melody.run(melody.parser().parse_args(["--adjust","--brightness","22","--tempo","1.2","--smoothness",".8"]),base=self.base)
+                self.assertEqual(result["requested"]["revision"],1)
+                self.assertEqual(result["requested"]["brightness"],22)
+                state.append(result)
+            elif len(state)==1:
+                status=melody.run(melody.parser().parse_args(["--status"]),base=self.base)
+                if status.get("applied") and status["applied"]["revision"]==1:state.append(status)
+        result=self.call("--apply","--minutes",".18",sleep=adjust_once)
+        self.assertEqual(result["verified"],7)
+        self.assertEqual(result["external_change"],0)
+        self.assertEqual(len(state),2)
+        self.assertEqual(state[-1]["applied"]["brightness"],22)
+        self.assertEqual(state[-1]["applied"]["fade_ms"],733)
+        notes=[(rid,p) for rid,p in self.bridge.writes if p["dynamics"]["duration"]!=melody.RESTORE_MS]
+        self.assertTrue(all(p["dimming"]["brightness"]<=15 for _,p in notes[:7]))
+        self.assertTrue(any(p["dimming"]["brightness"]==22 for _,p in notes[7:]))
+        self.assertTrue(any(rid==IDS[0] and p["dimming"]["brightness"]>6 for rid,p in notes[7:]))
+        self.assertEqual([sig.snapshot(v) for v in self.items.values()],baseline)
+        self.assertFalse((self.base/melody.controls.FILE).exists())
+        self.assertEqual(melody.run(melody.parser().parse_args(["--status"]),base=self.base)["status"],"inactive")
+
+    def test_startup_exact_brightness_and_fade(self):
+        baseline=[sig.snapshot(v) for v in self.items.values()]
+        state=[]
+        def observe(seconds):
+            self.bridge.sleep(seconds)
+            if not state:
+                current=melody.run(melody.parser().parse_args(["--status"]),base=self.base)
+                state.append(current["requested"])
+        result=self.call("--apply","--preset","welcome","--brightness","18","--fade-ms","1014",sleep=observe)
+        self.assertEqual(result["verified"],7)
+        self.assertEqual(state[0]["brightness"],18)
+        self.assertEqual(state[0]["fade_ms"],1014)
+        self.assertEqual(state[0]["beat_seconds"],1.134)
+        notes=[p for _,p in self.bridge.writes if p["dynamics"]["duration"]!=melody.RESTORE_MS]
+        self.assertTrue(all(p["dynamics"]["duration"]==1014 for p in notes))
+        self.assertTrue(any(p["dimming"]["brightness"]==18 for p in notes[:7]))
+        self.assertEqual([sig.snapshot(v) for v in self.items.values()],baseline)
+
+    def test_live_controls_scoping_validation_and_reset(self):
+        m=melody.controls
+        now=sig.utc_now().timestamp()
+        base=self.base
+        sig.atomic_json(base/sig.AMBIENT_SESSION,{"token":"old","expiry":now+20,"preset":"ambient"})
+        self.assertFalse(melody.run(melody.parser().parse_args(["--status"]),base=base)["supports_live_adjustment"])
+        with self.assertRaises(melody.MelodyError):melody.run(melody.parser().parse_args(["--adjust","--brightness","20"]),base=base)
+        marker={"token":"new","expiry":now+20,"preset":"ambient","control_version":1,"nominal_beat":melody.score.BEAT,"nominal_fade_ms":melody.score.FADE_MS}
+        sig.atomic_json(base/sig.AMBIENT_SESSION,marker)
+        sig.atomic_json(base/m.FILE,{"token":"wrong","brightness":30,"tempo":1.5,"smoothness":.9,"revision":1})
+        self.assertEqual(m.status(base,melody.STATUS)["requested"]["brightness"],15)
+        for args in (["--brightness","31"],["--tempo","2"],["--smoothness",".2"],["--brightness","nan"]):
+            with self.assertRaises(melody.MelodyError):melody.run(melody.parser().parse_args(["--adjust",*args]),base=base)
+        one=m.adjust(base,brightness=20); two=m.adjust(base,tempo=1.3)
+        self.assertEqual(two["requested"]["brightness"],20);self.assertEqual(two["requested"]["revision"],2)
+        reset=m.adjust(base,reset=True);self.assertFalse(reset["requested"]["brightness_override"])
+        self.assertEqual(reset["requested"]["brightness"],15)
+        self.assertEqual(reset["requested"]["tempo"],1)
+        marker["token"]="later";sig.atomic_json(base/sig.AMBIENT_SESSION,marker)
+        self.assertEqual(m.status(base,melody.STATUS)["requested"]["revision"],0)
+        self.assertFalse(m.status(base,melody.STATUS)["requested"]["brightness_override"])
 
     def test_exact_distinct_seven_and_read_only_preview(self):
         for invalid in (NAMES[:6], NAMES, NAMES[:6]+[NAMES[0]], NAMES[:6]+[IDS[0]],

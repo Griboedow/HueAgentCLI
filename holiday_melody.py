@@ -18,6 +18,7 @@ import print_signal as sig
 import ambient_design as ambient
 import bouquet_design as bouquet
 import motion_score as score
+import live_controls as controls
 
 
 COUNT = 7
@@ -114,12 +115,13 @@ class Voice:
                 "color": {"xy": {"x": round(x, 4), "y": round(y, 4)}}}
 
 
-    def score_command(self, note):
+    def score_command(self, note, explicit_brightness=None):
         point, accent = note
         x,y=sig.clip_xy(point,self.gamut)
         # An already dimmer lamp never gets a brighter note; keep every
         # participating voice on, including backgrounds, while owned.
-        brightness=min(self.level,max(self.minimum,self.level*accent))
+        level=self.level if explicit_brightness is None else max(self.minimum,explicit_brightness)
+        brightness=min(level,max(self.minimum,level*accent))
         return {"on":{"on":True},"dimming":{"brightness":brightness},
                 "color":{"xy":{"x":round(x,4),"y":round(y,4)}}}
 
@@ -260,6 +262,8 @@ def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, se
     start = clock()
     deadline = start + seconds
     beat_index=0
+    default_controls=controls.defaults(score.BEAT,score.FADE_MS)
+    settings=default_controls
     diagnostics=diagnostics if diagnostics is not None else {}
     diagnostics.update(beats=0,commands=0,external_before=0,external_after=0,unexpected_off=0)
 
@@ -270,7 +274,7 @@ def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, se
         sig.atomic_json(journal, list(entries.values()))
 
     def status():
-        sig.atomic_json(journal.with_name(STATUS),{"state":"playing","preset":preset,"owned":len(entries),"diagnostics":diagnostics})
+        sig.atomic_json(journal.with_name(STATUS),{"state":"playing","preset":preset,"token":session,"owned":len(entries),"diagnostics":diagnostics,"applied_controls":settings.public(score.BEAT)})
 
     def relinquish(rid):
         del voices[rid]  # Never rejoin, even if a later state looks familiar.
@@ -294,12 +298,14 @@ def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, se
         checkpoint()
         if done(): break
         beat = clock()
+        settings=controls.load(journal.parent,session,default_controls) if session else default_controls
+        lights.transition_ms=settings.fade(score.BEAT)
         notes=score.frame(beat_index,preset)
         issued = []
         for rid, voice in list(voices.items()):
             if done(): break
             previous = entries.get(rid)
-            desired=voice.score_command(notes[voice.index])
+            desired=voice.score_command(notes[voice.index],settings.brightness)
             if previous and previous["expected"]==desired:
                 continue  # no unnecessary PUT, including unchanged baseline voices
             fingerprint = previous["expected_observed"] if previous else voice.before
@@ -327,10 +333,10 @@ def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, se
             beat_index+=1
             diagnostics["beats"]+=1
             status()
-            sleep(min(score.BEAT,max(0,deadline-clock())))
+            sleep(min(settings.beat(score.BEAT),max(0,deadline-clock())))
             continue
         # Even a stop or deadline cannot shorten the last lamp's transition.
-        sleep(score.FADE_MS/1000+.12)
+        sleep(settings.fade(score.BEAT)/1000+.12)
         settled=settled_batch(lights,{rid:entries[rid] for rid in issued},sleep,external_ok=True,interval=.15,attempts=14)
         for rid in issued:
             entry = entries[rid]
@@ -351,7 +357,7 @@ def play(lights, voices, journal, stop, seconds, clock, sleep, *, lease=None, se
         status()
         # Device/network overhead may stretch the score, but never burst
         # through missed beats. The wall-clock deadline is still bounded.
-        pause = min(beat + score.BEAT, deadline) - clock()
+        pause = min(beat + settings.beat(score.BEAT), deadline) - clock()
         if voices and pause > 0 and not done():
             sleep(pause)
     return "stopped" if stop.exists() else "expired" if clock() >= deadline or preset=="welcome" and beat_index>=score.WELCOME_BEATS else "inactive"
@@ -388,6 +394,21 @@ def run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep)
 def _run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep):
     base = base or sig.private_dir()
     stop = base / STOP
+    tweaks=any(x is not None for x in (args.brightness,args.tempo,args.smoothness,args.fade_ms)) or args.reset
+    if args.adjust or args.status:
+        if args.light or args.allow_off or args.minutes is not None or args.preset is not None or (args.status and tweaks):
+            raise MelodyError("Use --adjust with control parameters, or --status alone.")
+        try:
+            if args.status:return controls.status(base,STATUS)
+            return controls.adjust(base,brightness=args.brightness,tempo=args.tempo,smoothness=args.smoothness,fade_ms=args.fade_ms,reset=args.reset)
+        except controls.ControlError as exc:raise MelodyError(str(exc)) from None
+    initial_controls=None
+    if tweaks:
+        if not args.apply or args.reset:raise MelodyError("Control parameters require --adjust or an explicit --apply; reset is live only.")
+        default=controls.defaults(score.BEAT,score.FADE_MS)
+        try:initial_controls=controls.update_settings(default,default,brightness=args.brightness,tempo=args.tempo,
+                                      smoothness=args.smoothness,fade_ms=args.fade_ms)
+        except controls.ControlError as exc:raise MelodyError(str(exc)) from None
     if args.stop:
         if args.light or args.allow_off or args.minutes is not None or args.preset is not None:
             raise MelodyError("Use --stop alone.")
@@ -441,7 +462,12 @@ def _run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep
         diagnostics={}
         session=uuid.uuid4().hex
         if session:
-            sig.atomic_json(base/sig.AMBIENT_SESSION,{"token":session,"expiry":sig.utc_now().timestamp()+duration+60,"preset":preset})
+            # Publish startup settings before exposing the new active token,
+            # under the same controller write lock used by live adjustments.
+            with controls.edit_lock(base):
+                if initial_controls is not None:controls.save_settings(base,session,initial_controls)
+                sig.atomic_json(base/sig.AMBIENT_SESSION,{"token":session,"expiry":sig.utc_now().timestamp()+duration+60,"preset":preset,"control_version":controls.VERSION,
+                    "nominal_beat":score.BEAT,"nominal_fade_ms":score.FADE_MS})
         try:
             status = play(sig.Lights(client, score.FADE_MS), voices, journal, stop,
                           duration, clock, sleep,lease=lease,session=session,diagnostics=diagnostics,preset=preset)
@@ -453,7 +479,9 @@ def _run(args, *, client=None, base=None, clock=time.monotonic, sleep=time.sleep
                     raise MelodyError("Shared lighting restoration pending; no conflicting writes.")
                 result = restore(client, journal, ids, sleep)
             finally:
-                if session: sig.marker_remove(base,sig.AMBIENT_SESSION,session)
+                if session:
+                    sig.marker_remove(base,sig.AMBIENT_SESSION,session)
+                    controls.cleanup(base,session)
                 stop.unlink(missing_ok=True)
         result["external_change"] += initial - len(voices)
         report={"status": status, "preset": preset, "skipped_off": COUNT-initial, **result, "diagnostics":diagnostics}
@@ -474,6 +502,13 @@ def parser():
     mode.add_argument("--apply", action="store_true", help="Play once until stopped or time expires")
     mode.add_argument("--stop", action="store_true", help="Request a graceful stop; no bridge access")
     mode.add_argument("--recover", action="store_true", help="Conditionally restore a stranded run only")
+    mode.add_argument("--adjust",action="store_true",help="Change a current supported melody at the next settled beat")
+    mode.add_argument("--status",action="store_true",help="Read current requested and applied settings; no bridge access")
+    p.add_argument("--brightness",type=float,help="Explicit live brightness ceiling, 1..30 percent")
+    p.add_argument("--tempo",type=float,help="Live tempo multiplier, 0.5..1.5")
+    p.add_argument("--smoothness",type=float,help="Live fraction of a beat for fading, 0.55..0.90")
+    p.add_argument("--fade-ms",type=float,help="Absolute fade duration, 400..2500 ms; stretches beat if needed")
+    p.add_argument("--reset",action="store_true",help="Restore live defaults (use with --adjust)")
     p.add_argument("--light", action="append", help="Exact light name or ID; repeat seven times in order")
     p.add_argument("--preset", choices=("ambient", "welcome"), help="Ambient loop (default) or short 20-second welcome")
     p.add_argument("--minutes", type=float, help="Maximum ambient play time, default 20, up to 60")

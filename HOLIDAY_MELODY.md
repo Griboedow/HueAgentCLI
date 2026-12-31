@@ -33,6 +33,37 @@ reduces network latency; ambiguous PUT outcomes are never retried automatically.
 Diagnostic counts distinguish pre-command changes, post-fade changes and unexpected
 off states without recording names or IDs.
 
+## Live control, without restarting playback
+
+While a supported melody is active, issue a separate local command:
+
+```text
+python holiday_melody.py --status
+python holiday_melody.py --adjust --brightness 18
+python holiday_melody.py --adjust --tempo 1.15 --smoothness 0.8
+python holiday_melody.py --adjust --fade-ms 1014
+python holiday_melody.py --adjust --reset
+```
+
+The brightness value is an explicit ceiling (1–30%). An explicit live setting
+may raise an initially dimmer lamp, but never changes the printer cue's 15%
+limit. Without an explicit adjustment each melody preserves the normal 15%
+ceiling and initially dimmer levels. Tempo is a multiplier (0.5–1.5); smoothness
+is the fraction of a beat spent fading (0.55–0.90). A fade is bounded below
+and leaves a settling margin. An explicit `--fade-ms` (400–2500 ms) stretches the beat minimally when needed;
+a subsequent `--smoothness` returns to proportional fading. The same tuning
+flags can be supplied with an explicit `--apply` command to start a new
+melody with those settings from its first beat. Existing brightness, tempo and smoothness
+settings are independent and unchanged unless supplied. Reset returns to the
+original score defaults, including the initial-level protection.
+
+The adjustment command does not touch Hue, does not stop or restart a run,
+and only records an atomic request for that unique active session. The
+playing process reads a revision at the next settled beat. `--status` shows
+both requested and actually applied settings; old processes report that
+live adjustment is unsupported until restarted once. No values are inherited
+by the next session. No changing printer, room or other effect settings.
+
 **Stop:** press Ctrl-C or run `python holiday_melody.py --stop` separately.
 This command only touches the melody marker, not the bridge or watcher. An
 unused marker cancels the next launch once. Allow the current fade and bounded bridge settling polls (two consecutive
