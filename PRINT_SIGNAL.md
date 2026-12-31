@@ -103,8 +103,10 @@ empty after a signal. Do not copy these files into Git.
   if it cannot verify Prague time, it suppresses the signal.
 - One gentle sequential wave through the configured four lights. Each filament
   color becomes a traveling accent (at most 15%) while the previous note
-  fades to a colored trail (about 3% or lower). No strobe or pre-lighting unused
-  lamps; never above the existing on lamp's level. If a lamp's minimum level
+  fades to a colored trail (about 3% or lower). An original four-note bell-like
+  cadence holds the first accent longer, then three shorter responses; a second
+  pass repeats that cadence for extra mapped colors. 350 ms fades, no strobe or
+  pre-lighting unused lamps; never above the existing on lamp's level. If a lamp's minimum level
   prevents this, the operation fails safely. If a switched-off lamp reports
   0 brightness, its hidden retained level may be unobservable; strict default
   suppresses the signal rather than invent a restoration value. If and only if
@@ -116,6 +118,12 @@ empty after a signal. Do not copy these files into Git.
   remains unverified and is explicitly labeled as such. Only the latest level
   is kept in memory per target, no status timeline or occupancy inference.
   Prefer the task-level AMS slot mapping and corresponding tray colors, captured during the same print. If unavailable, use observed active-tray colors during printed layers. Enhance saturation for non-neutral filament hues and mix in only 5% white; neutral colors remain neutral. One to four colors repeat across four lights; five to eight use a second pass through the same four lights. The palette indicates assigned/observed filaments, not exact extrusion coordinates. Otherwise use gentle green and warm white.
+- Bounded settled-read verification treats small Hue quantization changes as
+  compatible only when both the requested color/brightness and the observed
+  fingerprint agree. A still-moving/unstable bridge read remains conditionally
+  pending, rather than being mistaken for a manual override; conflicting known
+  states or external effects are not overwritten. Power and color restoration
+  are verified; an unobservable hidden off brightness is reported unverified.
 - Snapshot each lamp's power, dimming and active color mode. A private write-ahead
   restoration journal supports recovery after a crash. Restore only if the
   light still matches our temporary state; if an external user or Hue automation

@@ -216,7 +216,10 @@ class SignalTests(unittest.TestCase):
         counts=[]
         self.assertEqual(self.run_signal(sleeper=lambda _:counts.append(len(self.fake.writes))),"signaled")
         # One initial accent, then decay+accent on each beat, final decay.
-        self.assertEqual(counts[:6],[1,3,5,7,7,8])
+        # Multiple bounded readback polls/holds can share each write count,
+        # but no wait separates a preceding trail from the next accent.
+        first_seen=list(dict.fromkeys(counts))
+        self.assertEqual(first_seen[:5],[1,3,5,7,8])
 
     def test_quiet_guard_stops_new_trails_and_restores(self):
         originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
@@ -275,7 +278,7 @@ class SignalTests(unittest.TestCase):
         def manual(_):
             nonlocal count
             count+=1
-            if count==1:
+            if self.fake.writes and count==1:
                 self.fake.items[IDS[0]]["dimming"]["brightness"]=77
                 self.fake.items[IDS[0]]["on"]["on"]=True
         self.run_signal(sleeper=manual)
@@ -318,6 +321,72 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(sig.recover(self.fake,self.path,IDS,sleeper=lambda _:None),0)
         self.assertEqual(sig.snapshot(self.fake.get(IDS[0])),before)
         self.assertEqual(sig.load_json(self.path,None),[])
+
+    def test_print_quantization_drift_is_not_manual_change(self):
+        class Quantized(FakeLights):
+            n=0
+            def get(self,rid):
+                r=super().get(rid)
+                if r['on']['on'] and r['dimming']['brightness']<=15:
+                    self.n+=1;d=.08 if self.n%2 else -.08
+                    r['dimming']['brightness']+=d
+                    if not r['color_temperature']['mirek_valid']:
+                        r['color']['xy']['x']+=d/100
+                return r
+        self.fake=Quantized()
+        originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
+        self.assertEqual(self.run_signal(),"signaled")
+        self.assertEqual({i:sig.snapshot(self.fake.get(i)) for i in IDS},originals)
+        self.assertEqual(len([v for _,v in self.fake.writes if v['on']['on']]),8)
+
+    def test_print_dynamic_delay_settles_without_false_conflict(self):
+        class Delayed(FakeLights):
+            def __init__(self):super().__init__();self.delays={}
+            def set(self,rid,payload):
+                super().set(rid,payload);self.delays[rid]=2
+            def get(self,rid):
+                r=super().get(rid)
+                if self.delays.get(rid,0):
+                    self.delays[rid]-=1;r['dynamics']['status']='dynamic_palette'
+                return r
+        self.fake=Delayed()
+        originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
+        self.assertEqual(self.run_signal(),"signaled")
+        self.assertEqual({i:sig.snapshot(self.fake.get(i)) for i in IDS},originals)
+        self.assertEqual(sig.load_json(self.path,None),[])
+
+    def test_unsettled_print_fade_is_pending_not_external(self):
+        class Delayed(FakeLights):
+            stalled=True
+            def set(self,rid,payload):super().set(rid,payload)
+            def get(self,rid):
+                r=super().get(rid)
+                if self.stalled and r['on']['on']:r['dynamics']['status']='dynamic_palette'
+                return r
+        self.fake=Delayed()
+        originals={i:sig.snapshot(self.fake.get(i)) for i in IDS}
+        self.assertEqual(self.run_signal(),"restore_pending")
+        self.assertTrue(sig.load_json(self.path,[]))
+        self.fake.stalled=False
+        outcome={}
+        self.assertEqual(sig.recover(self.fake,self.path,IDS,sleeper=lambda _:None,outcome=outcome),0)
+        self.assertEqual({i:sig.snapshot(self.fake.get(i)) for i in IDS},originals)
+        self.assertEqual(outcome['external_change'],0)
+
+    def test_eight_colors_fit_original_window_at_normal_lan_latency(self):
+        class Clock:
+            t=0.
+            def __call__(self):return T+dt.timedelta(seconds=self.t)
+            def sleep(self,s):self.t+=s
+        clock=Clock()
+        class Latency(FakeLights):
+            def get(self,rid):clock.sleep(.07);return super().get(rid)
+            def set(self,rid,payload):clock.sleep(.10);super().set(rid,payload)
+        self.fake=Latency();self.c=sig.Completion('hash',T,('FF0000','00FF00','0000FF','FF00FF','FFFF00','00FFFF','AABBCC','FFAABB'))
+        r=sig.signal(self.fake,IDS,self.c,self.path,clock=clock,sleeper=clock.sleep,allow=lambda *a,**kw:True)
+        self.assertEqual(r,'signaled')
+        wave=[(rid,v) for rid,v in self.fake.writes if v['on']['on'] and v['dimming']['brightness']==15]
+        self.assertEqual([rid for rid,_ in wave],IDS*2)
 
     def test_marker_cleanup_retries_sharing_violation(self):
         base=self.path.parent; marker=base/"request.json"

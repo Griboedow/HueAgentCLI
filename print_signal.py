@@ -30,6 +30,10 @@ MAX_HISTORY = 64
 MAX_BRIGHTNESS = 15.0
 OFF_CUE_LEVEL = 15.0
 TRAIL_LEVEL = 3.0
+PRINT_FADE_MS = 350
+PRINT_RESTORE_MS = 600
+PRINT_SETTLE_SEC = .45
+PRINT_BEAT_HOLDS = (1.0, .62, .62, .68)
 TRANSITION_MS = 500
 STEP_SEC = 0.6
 QUIET_GUARD_SEC = 30
@@ -447,9 +451,44 @@ def recover(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=N
         return remaining
 
 
+class PrintTransitionPending(hue.HueError):
+    """The bridge did not settle to a static read; not proof of manual change."""
+
+
+def print_static_read(lights, rid, expected, sleeper):
+    """Bounded two-read agreement, with ordinary Hue quantization tolerance.
+
+    Return a stable matching state early. A stable *different* state is only
+    returned after the full settle window, and is never adopted as our state.
+    A persistent dynamic/unstable reading remains pending instead of guessing.
+    Explicit externally chosen effects are never overwritten.
+    """
+    previous=None
+    stable=False
+    for attempt in range(8):
+        resource=lights.get(rid)
+        if resource.get("effects",{}).get("status") not in (None,"no_effect"):
+            raise hue.HueError("External light effect is active.")
+        try:actual=snapshot(resource)
+        except hue.HueError:actual=None
+        stable=actual is not None and previous is not None and matches(actual,previous)
+        if stable and (matches(actual,expected) or
+                (not expected["on"]["on"] and expected["dimming"]["brightness"]==0 and visible_off_matches(actual,expected))):
+            return actual
+        previous=actual
+        if attempt<7:sleeper(.12)
+    if stable:return previous
+    raise PrintTransitionPending("Light readback did not settle; keep conditional restoration pending.")
+
+
 def _owned(actual, entry):
     if "expected_observed" in entry:
-        return actual == entry["expected_observed"]
+        observed=entry["expected_observed"]
+        if actual==observed:return True
+        # Only a settled print read may use the existing quantization tolerance;
+        # require agreement with BOTH the command and its observed fingerprint.
+        # Holiday/other callers keep their independent exact ownership policy.
+        return entry.get("print_cue") is True and matches(actual,observed) and matches(actual,entry["expected"])
     # An interrupted replacement PUT might never have reached the bridge.
     return (actual == entry.get("previous_observed") or actual == entry.get("previous_expected")
             or matches(actual, entry["expected"]))
@@ -470,21 +509,40 @@ def recover_locked(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, ou
     for i,entry in enumerate(entries):
         rid=entry["id"]
         try:
-            resource=lights.get(rid)
-            try:
-                actual=snapshot(resource)
-            except hue.HueError:
-                # A changed dynamic effect or capability is an external change,
-                # not permission to override it.
-                result["external_change"]+=1
-                atomic_json(journal,pending+entries[i+1:])
-                continue
+            readback=settle_read or (print_static_read if entry.get("print_cue") is True else None)
+            # Print may still be fading or returning quantized values from a
+            # prior PUT; the journal remains pending on an unstable read.
+            if entry.get("print_cue") is True:
+                try:
+                    actual=print_static_read(lights,rid,entry["expected"],sleeper)
+                except PrintTransitionPending:
+                    pending.append(entry)
+                    atomic_json(journal,pending+entries[i+1:])
+                    continue
+                except hue.HueError as exc:
+                    # Confirm an explicit active effect before classifying a
+                    # conflict; network/unavailable states remain retryable.
+                    resource=lights.get(rid)
+                    if resource.get("effects",{}).get("status") in (None,"no_effect"):
+                        raise exc
+                    result["external_change"]+=1
+                    atomic_json(journal,pending+entries[i+1:])
+                    continue
+            else:
+                resource=lights.get(rid)
+                try:
+                    actual=snapshot(resource)
+                except hue.HueError:
+                    result["external_change"]+=1
+                    atomic_json(journal,pending+entries[i+1:])
+                    continue
             owned=_owned(actual,entry)
             off_unknown=entry.get("off_hidden_unverified") is True
             intermediate=entry.get("off_intermediate")
             if intermediate and visible_off_matches(actual,intermediate):
                 owned=True
-            if actual==entry["before"] or (off_unknown and visible_off_matches(actual,entry["before"])):
+            if (actual==entry["before"] or (entry.get("print_cue") is True and matches(actual,entry["before"]))
+                    or (off_unknown and visible_off_matches(actual,entry["before"]))):
                 result["hidden_level_unverified" if off_unknown else "verified"]+=1
                 if verified_states is not None and not off_unknown:
                     verified_states[rid]={"before":entry["before"],"after":actual}
@@ -499,7 +557,7 @@ def recover_locked(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, ou
                     atomic_json(journal,pending+entries[i:])
                     lights.set(rid,{"on":{"on":False}})
                     sleeper(settle_sec)
-                    actual=settle_read(lights,rid,entry["off_intermediate"],sleeper) if settle_read else snapshot(lights.get(rid))
+                    actual=readback(lights,rid,entry["off_intermediate"],sleeper) if readback else snapshot(lights.get(rid))
                     if not visible_off_matches(actual,entry["off_intermediate"]):
                         if _owned(actual,entry):
                             pending.append(entry)
@@ -509,11 +567,14 @@ def recover_locked(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, ou
                         continue
                 lights.set(rid,restore)
                 sleeper(settle_sec)
-                restored=settle_read(lights,rid,entry["before"],sleeper) if settle_read else snapshot(lights.get(rid))
+                restored=readback(lights,rid,entry["before"],sleeper) if readback else snapshot(lights.get(rid))
                 # Readback must confirm on/off, dimming and active color mode.
-                if matches(restored,entry["before"]) or (off_unknown and visible_off_matches(restored,entry["before"])):
-                    result["hidden_level_unverified" if off_unknown else "verified"]+=1
-                    if verified_states is not None and not off_unknown:
+                hidden_after_off=(entry.get("print_cue") is True and not entry["before"]["on"]["on"]
+                                  and restored["dimming"]["brightness"]<=0
+                                  and visible_off_matches(restored,entry["before"]))
+                if matches(restored,entry["before"]) or ((off_unknown or hidden_after_off) and visible_off_matches(restored,entry["before"])):
+                    result["hidden_level_unverified" if off_unknown or hidden_after_off else "verified"]+=1
+                    if verified_states is not None and not off_unknown and not hidden_after_off:
                         verified_states[rid]={"before":entry["before"],"after":restored}
                 elif (_owned(restored,entry)
                       or (entry.get("off_intermediate") and visible_off_matches(restored,entry["off_intermediate"]))):
@@ -605,26 +666,38 @@ def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allo
         rid,before=originals[index%len(originals)]
         if not in_window():return None
         resource=lights.get(rid)
-        actual=snapshot(resource)
         entry=by_id.get(rid)
+        target=entry["expected"] if entry is not None else before
+        fingerprint=entry.get("expected_observed") if entry is not None else before
+        try:actual=snapshot(resource)
+        except hue.HueError:actual=None
+        # An exact static fingerprint was already settled; no redundant polling.
+        # Only a drift or dynamic report needs fresh bounded settlement.
+        if actual is None or actual!=fingerprint:
+            try:
+                actual=print_static_read(lights,rid,target,sleeper)
+            except PrintTransitionPending:
+                return None
         if entry is None:
-            if not accent or index>=len(originals) or actual!=before: return None
+            if not accent or index>=len(originals) or not matches(actual,before): return None
+            before=actual # retain actual compatible state immediately before first write
             if not entries and (clock()-completion.observed_at).total_seconds()>start_age:return None
             desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off)
             if not in_window():return None
-            entry={"id":rid,"before":before,"expected":desired}
+            entry={"id":rid,"before":before,"expected":desired,"print_cue":True}
             if unknown_off_level(before):
                 cached=cached_off_level(level_cache or {},rid,clock())
                 entry.update(off_hidden_unverified=True,restore_payload=restore_command(before,cached))
             entries.append(entry); by_id[rid]=entry
         else:
             prior=entry.get("expected_observed")
-            if prior is None or actual!=prior:return None
+            if prior is None or not _owned(actual,entry):return None
+            before=entry["before"]
             desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off,accent=accent)
             if not in_window():return None
             # Both previous and new fingerprints survive a lost replacement PUT.
             # Never claim ownership of a mismatching/manual state.
-            entry["previous_expected"]=prior
+            entry["previous_expected"]=actual
             entry["expected"]=desired
             entry.pop("expected_observed",None)
         atomic_json(journal,entries)
@@ -633,28 +706,37 @@ def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allo
 
     def confirm(issued):
         if not issued:return
-        # Trail and new accent are written together before a single fade/settle,
-        # so a 5-8 color job does not need twice the original wave duration.
-        sleeper(STEP_SEC)
+        # Decay and accent overlap; a normal beat has just one transition delay.
+        # Readback then requires two compatible static reads, not an in-flight
+        # value which happens to sit within the requested quantization range.
+        sleeper(PRINT_SETTLE_SEC)
         unsettled=list(issued)
-        for attempt in range(4):
+        previous={}
+        for attempt in range(8):
             for entry in list(unsettled):
+                rid=entry["id"]
                 try:
-                    settled=snapshot(lights.get(entry["id"]))
-                    if matches(settled,entry["expected"]):
-                        entry["expected_observed"]=settled
-                        entry.pop("previous_expected",None)
-                        atomic_json(journal,entries)
-                        unsettled.remove(entry)
+                    settled=snapshot(lights.get(rid))
                 except hue.HueError:
-                    pass
-            if not unsettled or attempt==3:break
-            sleeper(.15)
+                    settled=None
+                prior=previous.get(rid)
+                if settled is not None and prior is not None and matches(settled,prior) and matches(settled,entry["expected"]):
+                    entry["expected_observed"]=settled
+                    entry.pop("previous_expected",None)
+                    atomic_json(journal,entries)
+                    unsettled.remove(entry)
+                else:
+                    previous[rid]=settled
+            if not unsettled or attempt==7:break
+            sleeper(.12)
 
+    old_transition=getattr(lights,"transition_ms",None)
     try:
+        if old_transition is not None:lights.transition_ms=PRINT_FADE_MS
         count=max(len(originals),min(8,len(completion.colors)))
         for index in range(count):
             if not in_window():break
+            beat=clock()
             issued=[]
             if active is not None:
                 trail=write_note(active,False)
@@ -665,9 +747,11 @@ def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allo
                 active=index
                 issued.append(note)
             confirm(issued)
-        # The last accent is given a little hold and then decays naturally too.
-        # No new temporary write is initiated past the normal quiet/event guard.
-        sleeper(.45)
+            remain=PRINT_BEAT_HOLDS[index%4]-(clock()-beat).total_seconds()
+            if remain>0:sleeper(remain)
+        # Like the original bell: last note holds briefly, then softens. No new
+        # write beyond the existing completion/quiet-time window.
+        sleeper(.22)
         if active is not None and in_window():
             trail=write_note(active,False)
             confirm([trail] if trail is not None else [])
@@ -676,9 +760,13 @@ def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allo
         # A transport error between the paired writes can leave a fade in flight.
         # Wait its normal duration before conditional recovery; never assume it
         # reached either requested state if the readback disagrees.
-        if any("expected_observed" not in entry for entry in entries):
-            sleeper(STEP_SEC)
-        remaining=recover_locked(lights,journal,ids,sleeper=sleeper,outcome=outcome,verified_states=handoff_receipt)
+        if entries:sleeper(.60)
+        if old_transition is not None:lights.transition_ms=PRINT_RESTORE_MS
+        try:
+            remaining=recover_locked(lights,journal,ids,sleeper=sleeper,outcome=outcome,
+                                     settle_sec=.9,verified_states=handoff_receipt)
+        finally:
+            if old_transition is not None:lights.transition_ms=old_transition
     if remaining:
         return "restore_pending"
     if outcome["unverified"]:
