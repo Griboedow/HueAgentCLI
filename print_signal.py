@@ -1,0 +1,702 @@
+"""Optional, passive Bambu print-completion â†’ quiet Hue island wave.
+
+Requires explicit private configuration. Default is observe-only. No printer
+publish/control, no cloud, no logging raw reports, credentials, or job names.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import hue_agent as hue
+from bambu_reports import Printer, ReportSubscriber, job_identity, current_filament_color, ACTIVE, NON_SUCCESS
+
+UTC = dt.timezone.utc
+MAX_HISTORY = 64
+MAX_BRIGHTNESS = 15.0
+OFF_CUE_LEVEL = 15.0
+TRANSITION_MS = 500
+STEP_SEC = 0.6
+QUIET_GUARD_SEC = 30
+
+
+def private_dir():
+    return hue.config_path().parent
+
+
+def atomic_json(path: Path, data):
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+
+
+def utc_now():
+    return dt.datetime.now(UTC)
+
+
+def local_prague(now: dt.datetime):
+    """IANA zone when available; Windows fallback only on the exact Prague TZ."""
+    try:
+        return now.astimezone(ZoneInfo("Europe/Prague"))
+    except ZoneInfoNotFoundError:
+        if os.name == "nt":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation") as k:
+                name, _ = winreg.QueryValueEx(k, "TimeZoneKeyName")
+                try:
+                    disabled, _ = winreg.QueryValueEx(k, "DynamicDaylightTimeDisabled")
+                except FileNotFoundError:
+                    disabled = 0
+            if name.strip("\0") == "Central Europe Standard Time" and not disabled:
+                return now.astimezone()
+        raise hue.HueError("Cannot verify Europe/Prague timezone; signal suppressed.")
+
+
+def open_hours(local: dt.datetime, *, start=9, end=23, guard=0):
+    seconds = (local.hour * 60 + local.minute) * 60 + local.second + local.microsecond / 1e6
+    return start * 3600 <= seconds < end * 3600 - guard
+
+
+def permitted(now=None, *, guard=0):
+    return open_hours(local_prague(now or utc_now()), guard=guard)
+
+
+@dataclass
+class Completion:
+    job_hash: str
+    observed_at: dt.datetime
+    colors: tuple[str, ...]
+
+
+@dataclass
+class Detector:
+    seen: set[str] = field(default_factory=set)
+    armed: str | None = None
+    color_buffer: list[str] = field(default_factory=list)
+    last_active: dt.datetime | None = None
+
+    def reset_connection(self):
+        self.armed, self.last_active = None, None
+        self.color_buffer = []
+
+    def observe(self, report: dict, now: dt.datetime) -> Completion | None:
+        state = report.get("gcode_state")
+        identity = job_identity(report)
+        if state in ACTIVE:
+            # Partial status updates may omit identifiers. Never arm on those.
+            if identity is not None:
+                if identity != self.armed:
+                    self.armed = identity
+                    self.color_buffer = []
+                self.last_active = now
+            if self.armed and identity in {None, self.armed}:
+                color = current_filament_color(report)
+                if color and color not in self.color_buffer and len(self.color_buffer) < 8:
+                    self.color_buffer.append(color)
+            return None
+        if state in NON_SUCCESS:
+            self.armed, self.last_active = None, None
+            self.color_buffer = []
+            return None
+        if state != "FINISH":
+            # An unrelated job identity between explicit lifecycle updates
+            # invalidates the previously armed transition.
+            if identity and self.armed and identity != self.armed:
+                self.armed, self.last_active = None, None
+                self.color_buffer = []
+            return None
+        target, last, colors = self.armed, self.last_active, tuple(self.color_buffer)
+        self.armed, self.last_active = None, None
+        self.color_buffer = []
+        # Explicit terminal report AND same real job identity AND fresh observed
+        # active state. A stale FINISH at startup or a failed/cancelled job cannot
+        # arm the watcher. Fail closed if identity or error semantics are unknown.
+        if (not target or identity != target or not last or target in self.seen
+                or (now - last).total_seconds() > 900):
+            return None
+        if report.get("print_error", 0) not in (0, "0", "0x0", None):
+            return None
+        self.seen.add(target)
+        return Completion(target, now, colors)
+
+
+def config():
+    try:
+        p = private_dir() / "print-signal-private.json"
+        d = json.loads(p.read_text(encoding="utf-8"))
+        serial = d["printer_serial"]
+        if not isinstance(serial, str) or not re.fullmatch(r"[A-Za-z0-9]{10,30}", serial):
+            raise hue.HueError("Invalid configured printer.")
+        code = hue.dpapi(base64.b64decode(d["printer_code_dpapi"], validate=True), True).decode()
+        if not code:
+            raise hue.HueError("Printer credential unavailable.")
+        ca = Path(d["printer_ca"])
+        if not ca.is_file():
+            raise hue.HueError("Vendor printer trust bundle unavailable.")
+        ids = d["light_ids"]
+        if not isinstance(ids, list) or len(ids) != 4 or len(set(ids)) != 4 or not all(
+            isinstance(i, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", i) for i in ids
+        ):
+            raise hue.HueError("Exactly four distinct explicit light IDs are required.")
+        if (d.get("timezone"), d.get("hours_start"), d.get("hours_end")) != ("Europe/Prague", 9, 23):
+            raise hue.HueError("Required Prague quiet hours are not configured.")
+        return Printer(hue.private_ip(d["printer_host"]), serial, code, ca), ids
+    except (OSError, KeyError, ValueError, TypeError, UnicodeError):
+        raise hue.HueError("Private print-signal configuration missing or invalid.") from None
+
+
+def snapshot(resource: dict) -> dict:
+    if resource.get("effects", {}).get("status") not in (None, "no_effect"):
+        raise hue.HueError("Active effects are not overwritten.")
+    if resource.get("dynamics", {}).get("status") not in (None, "none"):
+        raise hue.HueError("Dynamic lighting is not overwritten.")
+    on = resource.get("on", {}).get("on")
+    level = resource.get("dimming", {}).get("brightness")
+    if not isinstance(on, bool) or not isinstance(level, (int, float)) or not math.isfinite(level):
+        raise hue.HueError("Required light controls unavailable.")
+    data = {"on": {"on": on}, "dimming": {"brightness": float(level)}}
+    ct = resource.get("color_temperature", {})
+    xy = resource.get("color", {}).get("xy")
+    if ct.get("mirek_valid") is True and isinstance(ct.get("mirek"), int):
+        data["color_temperature"] = {"mirek": ct["mirek"]}
+    elif isinstance(xy, dict) and all(isinstance(xy.get(k), (int, float)) for k in ("x", "y")):
+        data["color"] = {"xy": {"x": xy["x"], "y": xy["y"]}}
+    elif isinstance(ct.get("mirek"), int):
+        data["color_temperature"] = {"mirek": ct["mirek"]}
+    else:
+        raise hue.HueError("Cannot safely restore the active light color.")
+    return data
+
+
+def matches(actual: dict, expected: dict):
+    """Tight tolerance for bridge quantization only; compare active color mode."""
+    if actual.keys() != expected.keys():
+        return False
+    if actual["on"] != expected["on"]:
+        return False
+    if abs(actual["dimming"]["brightness"] - expected["dimming"]["brightness"]) > 0.7:
+        return False
+    if "color" in expected:
+        return all(abs(actual["color"]["xy"][k] - expected["color"]["xy"][k]) <= 0.004
+                   for k in ("x", "y"))
+    return abs(actual["color_temperature"]["mirek"] - expected["color_temperature"]["mirek"]) <= 2
+
+
+def color_xy(hex_color):
+    """Pastel sRGB â†’ CIE xy. White mix deliberately reduces saturation."""
+    rgb = [(int(hex_color[i:i+2],16)/255 * 0.65 + 0.35) for i in (0,2,4)]
+    linear = [v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4 for v in rgb]
+    r,g,b = linear
+    X = .4124564*r + .3575761*g + .1804375*b
+    Y = .2126729*r + .7151522*g + .0721750*b
+    Z = .0193339*r + .1191920*g + .9503041*b
+    return X/(X+Y+Z), Y/(X+Y+Z)
+
+
+def clip_xy(point, gamut):
+    """Nearest point of advertised Hue triangle if outside it."""
+    try:
+        a,b,c = [(float(gamut[k]["x"]),float(gamut[k]["y"])) for k in ("red","green","blue")]
+    except (KeyError, ValueError, TypeError):
+        raise hue.HueError("Color gamut unknown; refuse unbounded color update.") from None
+    def cross(a,b,p):
+        return (b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0])
+    signs = [cross(a,b,point),cross(b,c,point),cross(c,a,point)]
+    if not (min(signs)<0<max(signs)):
+        return point
+    def segment(a,b):
+        dx,dy=b[0]-a[0],b[1]-a[1]
+        q=((point[0]-a[0])*dx+(point[1]-a[1])*dy)/(dx*dx+dy*dy)
+        q=max(0,min(1,q))
+        return a[0]+q*dx,a[1]+q*dy
+    options=[segment(a,b),segment(b,c),segment(c,a)]
+    return min(options,key=lambda p:(p[0]-point[0])**2+(p[1]-point[1])**2)
+
+
+def unknown_off_level(before):
+    return not before["on"]["on"] and before["dimming"]["brightness"] <= 0
+
+
+def wave_payload(resource: dict, before: dict, index: int, colors: tuple[str, ...], *, allow_off=False):
+    if unknown_off_level(before):
+        if not allow_off:
+            raise hue.HueError("Off light has no restorable remembered brightness.")
+        level = OFF_CUE_LEVEL
+    else:
+        level = min(MAX_BRIGHTNESS, before["dimming"]["brightness"])
+    minimum = resource.get("dimming", {}).get("min_dim_level") or 1
+    if level < minimum:
+        raise hue.HueError("Target's minimum level exceeds the soft signal limit.")
+    result = {"on": {"on": True}, "dimming": {"brightness": level}}
+    if "color" in resource and resource["color"].get("gamut"):
+        palette = colors if colors else ("6BCB83", "FFD6A0")
+        point = color_xy(palette[index % len(palette)])
+        x,y = clip_xy(point, resource["color"]["gamut"])
+        result["color"] = {"xy": {"x":round(x,4),"y":round(y,4)}}
+    elif "color_temperature" in resource:
+        desired = (330, 400)[index % 2]
+        bounds = resource["color_temperature"].get("mirek_schema",{})
+        lo, hi = bounds.get("mirek_minimum",153), bounds.get("mirek_maximum",500)
+        result["color_temperature"] = {"mirek": max(lo,min(hi,desired))}
+    else:
+        raise hue.HueError("No compatible subtle color effect.")
+    return result
+
+
+class Lights:
+    def __init__(self, client):
+        self.client=client
+
+    def get(self, rid):
+        if not re.fullmatch(r"[a-fA-F0-9-]{36}", rid):
+            raise hue.HueError("Invalid configured light ID.")
+        data=self.client._data(self.client.request("GET",f"/clip/v2/resource/light/{rid}"))
+        if len(data)!=1 or data[0].get("id") != rid:
+            raise hue.HueError("Configured light unavailable.")
+        return data[0]
+
+    def set(self,rid,payload):
+        self.client.update("light",rid,{**payload,"dynamics":{"duration":TRANSITION_MS}})
+
+
+def visible_off_matches(actual,before):
+    """Off hides the remembered level; check true off and exact visible color mode."""
+    if actual["on"]["on"] or before["on"]["on"]:
+        return False
+    comparison={**actual,"dimming":before["dimming"]}
+    return matches(comparison,before)
+
+
+def restore_command(before,cached_level=None):
+    if not unknown_off_level(before):
+        return before
+    # Brightness zero is not a valid reversible dimming target. For an
+    # explicitly allowed off cue, restore power/color and only a previously
+    # observed valid level if available, never claim the hidden value proven.
+    payload={k:v for k,v in before.items() if k!="dimming"}
+    if isinstance(cached_level,(int,float)) and 1<=cached_level<=100:
+        payload["dimming"]={"brightness":cached_level}
+    return payload
+
+
+def sample_levels(lights,ids,cache,now):
+    """Latest actual on level only, no timeline/history and no occupancy inference."""
+    for rid in ids:
+        try:
+            r=lights.get(rid)
+            s=snapshot(r)
+        except (hue.HueError,OSError):
+            continue
+        if s["on"]["on"] and 1<=s["dimming"]["brightness"]<=100:
+            cache[rid]={"level":s["dimming"]["brightness"],"at":now,"off_seen":None}
+        elif rid in cache and cache[rid]["off_seen"] is None:
+            # Only trust an observed onâ†’off transition in consecutive recent
+            # samples. Keep one level, never store the underlying events.
+            if (now-cache[rid]["at"]).total_seconds()<=65:
+                cache[rid]["off_seen"]=now
+            else:
+                del cache[rid]
+
+
+def cached_off_level(cache,rid,now):
+    item=cache.get(rid)
+    if item and item.get("off_seen") is not None and (now-item["off_seen"]).total_seconds()<=1800:
+        return item.get("level")
+    return None
+
+
+def recover(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=None):
+    """Restore only the exact states changed by us, conditionally, never new signals."""
+    entries=load_json(journal,[])
+    if not isinstance(entries,list):
+        raise hue.HueError("Restoration journal invalid.")
+    pending=[]
+    result = {"verified":0,"external_change":0,"unverified":0,"hidden_level_unverified":0}
+    for entry in list(entries):
+        if (not isinstance(entry,dict) or entry.get("id") not in allowed_ids
+                or "before" not in entry or "expected" not in entry):
+            raise hue.HueError("Invalid restoration target.")
+    for i,entry in enumerate(entries):
+        rid=entry["id"]
+        try:
+            resource=lights.get(rid)
+            try:
+                actual=snapshot(resource)
+            except hue.HueError:
+                # A changed dynamic effect or capability is an external change,
+                # not permission to override it.
+                result["external_change"]+=1
+                atomic_json(journal,pending+entries[i+1:])
+                continue
+            expected=entry.get("expected_observed") or entry["expected"]
+            owned=(actual==expected) if "expected_observed" in entry else matches(actual,expected)
+            off_unknown=entry.get("off_hidden_unverified") is True
+            intermediate=entry.get("off_intermediate")
+            if off_unknown and intermediate and visible_off_matches(actual,intermediate):
+                owned=True
+            if actual==entry["before"] or (off_unknown and visible_off_matches(actual,entry["before"])):
+                result["hidden_level_unverified" if off_unknown else "verified"]+=1
+            elif owned:
+                restore=entry.get("restore_payload",entry["before"])
+                # If an off-light cache contains a brighter remembered level,
+                # first confirm the lamp is OFF before restoring that level;
+                # never briefly raise it above the notification cap.
+                restore_level=restore.get("dimming",{}).get("brightness",0)
+                if off_unknown and restore_level>MAX_BRIGHTNESS and actual["on"]["on"]:
+                    entry["off_intermediate"]={**expected,"on":{"on":False}}
+                    atomic_json(journal,pending+entries[i:])
+                    lights.set(rid,{"on":{"on":False}})
+                    sleeper(STEP_SEC)
+                    actual=snapshot(lights.get(rid))
+                    if not visible_off_matches(actual,entry["off_intermediate"]):
+                        if actual==expected or matches(actual,expected):
+                            pending.append(entry)
+                        else:
+                            result["external_change"]+=1
+                        atomic_json(journal,pending+entries[i+1:])
+                        continue
+                lights.set(rid,restore)
+                sleeper(STEP_SEC)
+                restored=snapshot(lights.get(rid))
+                # Readback must confirm on/off, dimming and active color mode.
+                if matches(restored,entry["before"]) or (off_unknown and visible_off_matches(restored,entry["before"])):
+                    result["hidden_level_unverified" if off_unknown else "verified"]+=1
+                elif ((restored==expected if "expected_observed" in entry else matches(restored,expected))
+                      or (off_unknown and entry.get("off_intermediate") and visible_off_matches(restored,entry["off_intermediate"]))):
+                    pending.append(entry)
+                else:
+                    # Do not claim exact restoration and do not fight a state
+                    # we no longer own (manual edit or unconfirmed device state).
+                    result["unverified"]+=1
+            else:
+                result["external_change"]+=1
+        except (hue.HueError,OSError,EOFError):
+            pending.append(entry)
+        atomic_json(journal,pending+entries[i+1:])
+    if outcome is not None:
+        outcome.update(result)
+    return len(pending)
+
+def signal(lights, ids, completion: Completion, journal: Path,
+           *, clock=utc_now, sleeper=time.sleep, allow=permitted, allow_off=False, level_cache=None):
+    # No late replay: actual FINISH must have been observed moments ago.
+    now=clock()
+    if (now-completion.observed_at).total_seconds()>5 or not allow(now,guard=QUIET_GUARD_SEC):
+        return "suppressed"
+    if recover(lights,journal,ids,sleeper=sleeper):
+        return "unrestored_previous"
+    # Preflight every payload and restorable state before ANY write. A lamp
+    # reporting zero/below-minimum remembered level cannot be restored exactly.
+    originals=[]
+    for i,rid in enumerate(ids):
+        r=lights.get(rid)
+        before=snapshot(r)
+        try:
+            wave_payload(r,before,i,completion.colors,allow_off=allow_off)
+        except hue.HueError:
+            return "suppressed_unrestorable"
+        originals.append((rid,before))
+    entries=[]
+    try:
+        for index,(rid,before) in enumerate(originals):
+            elapsed=(clock()-completion.observed_at).total_seconds()
+            if (not entries and elapsed>5) or elapsed>12 or not allow(clock(),guard=QUIET_GUARD_SEC-8):
+                break
+            resource=lights.get(rid)
+            if snapshot(resource)!=before:
+                # Respect manual/Hue automation changes.
+                continue
+            if (not entries and (clock()-completion.observed_at).total_seconds()>5):
+                break
+            desired=wave_payload(resource,before,index,completion.colors,allow_off=allow_off)
+            # Save before writing, making even uncertain network outcomes recoverable.
+            entry={"id":rid,"before":before,"expected":desired}
+            if unknown_off_level(before):
+                cached=cached_off_level(level_cache or {},rid,clock())
+                entry.update(off_hidden_unverified=True,restore_payload=restore_command(before,cached))
+            entries.append(entry)
+            atomic_json(journal,entries)
+            lights.set(rid,desired)
+            sleeper(STEP_SEC)
+            # Tight ownership fingerprint from settled readback, not merely
+            # the command. Do not adopt a differing external change.
+            try:
+                settled=snapshot(lights.get(rid))
+                if matches(settled,desired):
+                    entries[-1]["expected_observed"]=settled
+                    atomic_json(journal,entries)
+            except hue.HueError:
+                pass
+        sleeper(0.65)
+    finally:
+        outcome={}
+        remaining=recover(lights,journal,ids,sleeper=sleeper,outcome=outcome)
+    if remaining:
+        return "restore_pending"
+    if outcome["unverified"]:
+        return "restore_unverified"
+    if outcome["external_change"]:
+        return "external_change_preserved"
+    if outcome["hidden_level_unverified"]:
+        return "off_restored_hidden_level_unverified"
+    return "signaled" if entries else "unchanged"
+
+
+def mark_history(path, records, completion, result):
+    records.append({"job_hash":completion.job_hash,"finished_at":completion.observed_at.isoformat(),
+                    "result":result,"known_color_count":len(completion.colors)})
+    del records[:-MAX_HISTORY]
+    atomic_json(path,records)
+
+
+def watcher(apply=False):
+    printer,ids=config()
+    base=private_dir()
+    allow_off=load_json(base/"print-signal-private.json",{}).get("allow_off_cue") is True
+    level_cache={}
+    history=base/("print-signal-history.json" if apply else "print-signal-observe-history.json")
+    status=base/("print-signal-status.json" if apply else "print-signal-observe-status.json")
+    journal=base/"print-signal-restore.json"
+    stop=base/("print-signal-stop" if apply else "print-signal-stop-observe")
+    records=load_json(history,[])
+    if not isinstance(records,list):
+        raise hue.HueError("Completion history invalid; refuse to signal.")
+    detector=Detector(seen={x["job_hash"] for x in records})
+    lights=Lights(hue.Client(hue.load_config())) if apply else None
+    last_status=0.0
+    last_state=None
+    delay=2
+    mode="active" if apply else "observe"
+
+    def update_status(state, extra=None):
+        data={"mode":mode,"state":state,"checked_at":utc_now().isoformat(),
+              "armed":bool(detector.armed),"known_color_count":len(detector.color_buffer)}
+        if extra:
+            data.update(extra)
+        atomic_json(status,data)
+
+    # A previous interrupted signal can only be conditionally restored.
+    if apply:
+        recover(lights,journal,ids)
+        if allow_off:
+            sample_levels(lights,ids,level_cache,utc_now())
+
+    while not stop.exists():
+        try:
+            update_status("connecting")
+            detector.reset_connection()
+            with ReportSubscriber(printer) as reports:
+                delay=2
+                last_state=None
+                for report in reports.reports(heartbeat=True):
+                    if stop.exists():
+                        break
+                    now=utc_now()
+                    completion=detector.observe(report,now) if report else None
+                    state=(report or {}).get("gcode_state") or last_state or "connected"
+                    if completion:
+                        # Commit dedup before any light changes; never replay a
+                        # signal after restart or on failures.
+                        mark_history(history,records,completion,"committed" if apply else "observed")
+                        result="observed"
+                        if apply:
+                            try:
+                                result=signal(lights,ids,completion,journal,allow_off=allow_off,level_cache=level_cache)
+                            except (hue.HueError,OSError,EOFError):
+                                result="signal_error"
+                            records[-1]["result"]=result
+                            atomic_json(history,records)
+                        update_status(state,{"last_completion":records[-1]})
+                        last_status=time.monotonic()
+                    elif state!=last_state or time.monotonic()-last_status>=30:
+                        if apply and load_json(journal,[]):
+                            recover(lights,journal,ids)
+                        if apply and allow_off:
+                            sample_levels(lights,ids,level_cache,now)
+                        update_status(state,{"last_completion":records[-1] if records else None})
+                        last_status=time.monotonic()
+                    last_state=state
+        except (hue.HueError,OSError,EOFError,UnicodeError) as exc:
+            # Bounded compact status only, no raw error or data. Retry slowly.
+            detector.reset_connection()
+            update_status("disconnected",{"error_type":type(exc).__name__})
+            if apply and load_json(journal,[]):
+                try:
+                    recover(lights,journal,ids)
+                except (hue.HueError,OSError,EOFError):
+                    pass
+            # Bounded backoff, checking the stop marker without busy polling.
+            for _ in range(delay):
+                if stop.exists():
+                    break
+                time.sleep(1)
+            delay=min(delay*2,60)
+    remaining=0
+    if apply:
+        try:
+            remaining=recover(lights,journal,ids)
+        except (hue.HueError,OSError):
+            remaining=len(load_json(journal,[]))
+    update_status("stopped",{"restore_pending":remaining})
+
+
+class WatchLock:
+    """One local Windows process per mode; no stale PID lock after crash."""
+    def __init__(self, path):
+        self.path=path
+        self.f=None
+
+    def __enter__(self):
+        if os.name!="nt":
+            raise hue.HueError("Private DPAPI watcher runs on Windows.")
+        import msvcrt
+        self.f=self.path.open("a+b")
+        if self.f.tell()==0:
+            self.f.write(b"0");self.f.flush()
+        self.f.seek(0)
+        try:
+            msvcrt.locking(self.f.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError:
+            self.f.close()
+            raise hue.HueError("A watcher is already running.") from None
+        return self
+
+    def __exit__(self,*_):
+        import msvcrt
+        self.f.seek(0)
+        try:msvcrt.locking(self.f.fileno(),msvcrt.LK_UNLCK,1)
+        finally:self.f.close()
+
+
+def configure_interactive(args):
+    """Manual setup for other users, never extract or print a stored access code."""
+    import getpass
+    if not all((args.printer_host,args.printer_serial,args.printer_ca)) or len(args.light or [])!=4:
+        raise hue.HueError("Setup requires host, serial, installed vendor CA and exactly four light selectors.")
+    if not re.fullmatch(r"[A-Za-z0-9]{10,30}",args.printer_serial):
+        raise hue.HueError("Invalid printer serial.")
+    host=hue.private_ip(args.printer_host)
+    ca=Path(args.printer_ca).resolve()
+    if not ca.is_file():
+        raise hue.HueError("Installed vendor printer CA not found.")
+    path=private_dir()/"print-signal-private.json"
+    if path.exists() and not args.replace:
+        raise hue.HueError("Private configuration already exists. Use --replace explicitly.")
+    # Resolve exact names/IDs using the already-authorized Hue configuration;
+    # reject duplicate targets before requesting a printer credential.
+    client=hue.Client(hue.load_config())
+    resources=client.resources("light")
+    ids=[]
+    for selector in args.light:
+        r=hue.pick(resources,selector,"light")
+        # Owner may explicitly allow the best-effort off cue. Otherwise the
+        # source can still be configured while the lamps are currently off.
+        snapshot(r)
+        ids.append(r["id"])
+    if len(set(ids))!=4:
+        raise hue.HueError("Four unique lights required.")
+    code=getpass.getpass("Authorized Bambu LAN access code (hidden): ")
+    if not code:
+        raise hue.HueError("No access code supplied.")
+    printer=Printer(host,args.printer_serial,code,ca)
+    with ReportSubscriber(printer) as sub:
+        sample=next(sub.reports(max_wait=15),None)
+        if sample is None:
+            raise hue.HueError("No real printer report received.")
+    local_prague(utc_now())
+    data={"printer_host":host,"printer_serial":args.printer_serial,
+          "printer_code_dpapi":base64.b64encode(hue.dpapi(code.encode())).decode(),
+          "printer_ca":str(ca),"light_ids":ids,"timezone":"Europe/Prague","hours_start":9,"hours_end":23,
+          "allow_off_cue":bool(args.allow_off_cue)}
+    path.parent.mkdir(parents=True,exist_ok=True)
+    atomic_json(path,data)
+    return {"configured":True,"lights":4,"report_received":True}
+
+
+def main():
+    parser=argparse.ArgumentParser(description="Passive print completion watcher; no printer commands.")
+    parser.add_argument("--apply",action="store_true",help="Enable actual authorized four-light signal; default observe-only")
+    parser.add_argument("--check-config",action="store_true")
+    parser.add_argument("--configure",action="store_true",help="Interactive private setup")
+    parser.add_argument("--printer-host")
+    parser.add_argument("--printer-serial")
+    parser.add_argument("--printer-ca")
+    parser.add_argument("--light",action="append",help="Exact light name or ID; repeat four times")
+    parser.add_argument("--replace",action="store_true")
+    parser.add_argument("--allow-off-cue",action="store_true",help="Setup only: owner permits 15 percent temporary cue from off despite unverified hidden brightness")
+    args=parser.parse_args()
+    try:
+        if args.configure:
+            if args.apply or args.check_config:
+                raise hue.HueError("Setup cannot apply lighting changes.")
+            print(json.dumps(configure_interactive(args)))
+        elif args.check_config:
+            printer,ids=config()
+            # Verify only read-only TLS/subscribe; no physical changes.
+            with ReportSubscriber(printer) as sub:
+                sample=next(sub.reports(max_wait=15),None)
+                if sample is None:
+                    raise hue.HueError("No current printer status received.")
+            local_prague(utc_now())
+            lights=Lights(hue.Client(hue.load_config()))
+            allow_off=load_json(private_dir()/"print-signal-private.json",{}).get("allow_off_cue") is True
+            ready=0
+            for index,rid in enumerate(ids):
+                resource=lights.get(rid)
+                try:
+                    wave_payload(resource,snapshot(resource),index,(),allow_off=allow_off)
+                    ready+=1
+                except hue.HueError:
+                    pass
+            print(json.dumps({"configured":True,"lights":len(ids),"report_received":bool(sample),
+                              "known_job_identity":bool(job_identity(sample)),"hour_window_verified":True,
+                              "cue_capable_lights_now":ready,"cue_ready_now":ready==len(ids),
+                              "allow_off_cue":allow_off}))
+        else:
+            if args.allow_off_cue:
+                raise hue.HueError("Off-cue authorization can only be saved during explicit setup.")
+            with WatchLock(private_dir()/("print-signal-active.lock" if args.apply else "print-signal-observe.lock")):
+                try:
+                    watcher(args.apply)
+                except (hue.HueError,OSError,EOFError,ValueError,TypeError):
+                    mode="active" if args.apply else "observe"
+                    path=private_dir()/("print-signal-status.json" if args.apply else "print-signal-observe-status.json")
+                    atomic_json(path,{"mode":mode,"state":"setup_failed","checked_at":utc_now().isoformat()})
+                    raise
+        return 0
+    except (hue.HueError,OSError,EOFError,ValueError,TypeError):
+        print(json.dumps({"error":"Watcher setup or source unavailable."}),file=sys.stderr)
+        return 1
+
+
+if __name__=="__main__":
+    sys.exit(main())
+
+
+
+
+
+
+
+

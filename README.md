@@ -93,3 +93,7 @@ python -m unittest -v
 ```
 
 The default tests use fake resources or isolated temporary configuration. They do not connect to your Bridge or change any light. On Windows they also check DPAPI encryption and non-plaintext storage. Test against a real Bridge with the read-only commands first; only use `--apply` on a target authorized for a real change.
+
+## Optional Bambu print-completion wave
+
+See [PRINT_SIGNAL.md](PRINT_SIGNAL.md) for a separate, opt-in, read-only printer watcher and a slow four-light signal during Prague daytime hours.

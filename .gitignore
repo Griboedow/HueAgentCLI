@@ -11,3 +11,11 @@ bridge.json
 *.secret.json
 *.log
 *.lnk
+
+*private.json
+*restore.json
+*status.json
+*history.json
+*.lock
+*.pid
+*.tmp
