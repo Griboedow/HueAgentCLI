@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
+import errno
 import colorsys
 import datetime as dt
 import json
@@ -29,6 +31,8 @@ OFF_CUE_LEVEL = 15.0
 TRANSITION_MS = 500
 STEP_SEC = 0.6
 QUIET_GUARD_SEC = 30
+PRINT_JOURNAL = "print-signal-restore.json"
+HOLIDAY_JOURNAL = "holiday-melody-restore.json"
 
 
 def private_dir():
@@ -49,6 +53,38 @@ def load_json(path: Path, default):
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
+
+
+@contextmanager
+def effect_lock(directory: Path):
+    """Nonblocking, process-scoped ownership, separate from the watcher lock.
+
+    Keep the file in place. Closing the handle (including on process exit)
+    releases the OS lock; the file's existence never implies ownership.
+    """
+    with (directory / "hue-effect.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)  # A byte-range lock may extend beyond EOF.
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            yield False
+            return
+        yield True
+
+
+def holiday_pending(directory):
+    # A crashed effect loses its OS lock but not its restoration claim.
+    try:
+        return load_json(directory / HOLIDAY_JOURNAL, []) != []
+    except (ValueError, OSError):
+        return True
 
 
 def utc_now():
@@ -281,8 +317,9 @@ def wave_payload(resource: dict, before: dict, index: int, colors: tuple[str, ..
 
 
 class Lights:
-    def __init__(self, client):
+    def __init__(self, client, transition_ms=TRANSITION_MS):
         self.client=client
+        self.transition_ms=transition_ms
 
     def get(self, rid):
         if not re.fullmatch(r"[a-fA-F0-9-]{36}", rid):
@@ -293,7 +330,7 @@ class Lights:
         return data[0]
 
     def set(self,rid,payload):
-        self.client.update("light",rid,{**payload,"dynamics":{"duration":TRANSITION_MS}})
+        self.client.update("light",rid,{**payload,"dynamics":{"duration":self.transition_ms}})
 
 
 def visible_off_matches(actual,before):
@@ -314,6 +351,14 @@ def restore_command(before,cached_level=None):
     if isinstance(cached_level,(int,float)) and 1<=cached_level<=100:
         payload["dimming"]={"brightness":cached_level}
     return payload
+
+
+def sample_levels_guarded(lights,ids,cache,now,base):
+    with effect_lock(base) as acquired:
+        if not acquired or holiday_pending(base):
+            cache.clear()
+            return
+        sample_levels(lights,ids,cache,now)
 
 
 def sample_levels(lights,ids,cache,now):
@@ -343,7 +388,24 @@ def cached_off_level(cache,rid,now):
 
 
 def recover(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=None):
-    """Restore only the exact states changed by us, conditionally, never new signals."""
+    """Watcher startup, heartbeat, disconnect and shutdown all use this gate."""
+    with effect_lock(journal.parent) as acquired:
+        if not acquired or holiday_pending(journal.parent):
+            return len(load_json(journal, []))
+        return recover_locked(lights, journal, allowed_ids, sleeper=sleeper, outcome=outcome)
+
+
+def _owned(actual, entry):
+    if "expected_observed" in entry:
+        return actual == entry["expected_observed"]
+    # An interrupted replacement PUT might never have reached the bridge.
+    return (actual == entry.get("previous_observed") or actual == entry.get("previous_expected")
+            or matches(actual, entry["expected"]))
+
+
+def recover_locked(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=None,
+                   settle_sec=STEP_SEC):
+    """Conditional restore. Caller must hold effect_lock through verification."""
     entries=load_json(journal,[])
     if not isinstance(entries,list):
         raise hue.HueError("Restoration journal invalid.")
@@ -365,14 +427,10 @@ def recover(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=N
                 result["external_change"]+=1
                 atomic_json(journal,pending+entries[i+1:])
                 continue
-            expected=entry.get("expected_observed") or entry["expected"]
-            owned=(actual==expected) if "expected_observed" in entry else matches(actual,expected)
-            prior=entry.get("previous_expected")
-            if prior is not None and actual==prior:
-                owned=True
+            owned=_owned(actual,entry)
             off_unknown=entry.get("off_hidden_unverified") is True
             intermediate=entry.get("off_intermediate")
-            if off_unknown and intermediate and visible_off_matches(actual,intermediate):
+            if intermediate and visible_off_matches(actual,intermediate):
                 owned=True
             if actual==entry["before"] or (off_unknown and visible_off_matches(actual,entry["before"])):
                 result["hidden_level_unverified" if off_unknown else "verified"]+=1
@@ -382,27 +440,27 @@ def recover(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=N
                 # first confirm the lamp is OFF before restoring that level;
                 # never briefly raise it above the notification cap.
                 restore_level=restore.get("dimming",{}).get("brightness",0)
-                if off_unknown and restore_level>MAX_BRIGHTNESS and actual["on"]["on"]:
-                    entry["off_intermediate"]={**expected,"on":{"on":False}}
+                if not entry["before"]["on"]["on"] and restore_level>MAX_BRIGHTNESS and actual["on"]["on"]:
+                    entry["off_intermediate"]={**actual,"on":{"on":False}}
                     atomic_json(journal,pending+entries[i:])
                     lights.set(rid,{"on":{"on":False}})
-                    sleeper(STEP_SEC)
+                    sleeper(settle_sec)
                     actual=snapshot(lights.get(rid))
                     if not visible_off_matches(actual,entry["off_intermediate"]):
-                        if actual==expected or matches(actual,expected):
+                        if _owned(actual,entry):
                             pending.append(entry)
                         else:
                             result["external_change"]+=1
                         atomic_json(journal,pending+entries[i+1:])
                         continue
                 lights.set(rid,restore)
-                sleeper(STEP_SEC)
+                sleeper(settle_sec)
                 restored=snapshot(lights.get(rid))
                 # Readback must confirm on/off, dimming and active color mode.
                 if matches(restored,entry["before"]) or (off_unknown and visible_off_matches(restored,entry["before"])):
                     result["hidden_level_unverified" if off_unknown else "verified"]+=1
-                elif ((restored==expected if "expected_observed" in entry else matches(restored,expected)) or (prior is not None and restored==prior)
-                      or (off_unknown and entry.get("off_intermediate") and visible_off_matches(restored,entry["off_intermediate"]))):
+                elif (_owned(restored,entry)
+                      or (entry.get("off_intermediate") and visible_off_matches(restored,entry["off_intermediate"]))):
                     pending.append(entry)
                 else:
                     # Do not claim exact restoration and do not fight a state
@@ -419,11 +477,20 @@ def recover(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=N
 
 def signal(lights, ids, completion: Completion, journal: Path,
            *, clock=utc_now, sleeper=time.sleep, allow=permitted, allow_off=False, level_cache=None):
+    # The watcher has already committed the job hash. Never wait or queue it.
+    with effect_lock(journal.parent) as acquired:
+        if not acquired or holiday_pending(journal.parent):
+            return "suppressed_busy"
+        return _signal_locked(lights, ids, completion, journal, clock, sleeper, allow,
+                              allow_off, level_cache)
+
+
+def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allow_off, level_cache):
     # No late replay: actual FINISH must have been observed moments ago.
     now=clock()
     if (now-completion.observed_at).total_seconds()>5 or not allow(now,guard=QUIET_GUARD_SEC):
         return "suppressed"
-    if recover(lights,journal,ids,sleeper=sleeper):
+    if recover_locked(lights,journal,ids,sleeper=sleeper):
         return "unrestored_previous"
     # Preflight every payload and restorable state before ANY write. A lamp
     # reporting zero/below-minimum remembered level cannot be restored exactly.
@@ -479,7 +546,7 @@ def signal(lights, ids, completion: Completion, journal: Path,
         sleeper(0.65)
     finally:
         outcome={}
-        remaining=recover(lights,journal,ids,sleeper=sleeper,outcome=outcome)
+        remaining=recover_locked(lights,journal,ids,sleeper=sleeper,outcome=outcome)
     if remaining:
         return "restore_pending"
     if outcome["unverified"]:
@@ -505,7 +572,7 @@ def watcher(apply=False):
     level_cache={}
     history=base/("print-signal-history.json" if apply else "print-signal-observe-history.json")
     status=base/("print-signal-status.json" if apply else "print-signal-observe-status.json")
-    journal=base/"print-signal-restore.json"
+    journal=base/PRINT_JOURNAL
     stop=base/("print-signal-stop" if apply else "print-signal-stop-observe")
     records=load_json(history,[])
     if not isinstance(records,list):
@@ -528,7 +595,7 @@ def watcher(apply=False):
     if apply:
         recover(lights,journal,ids)
         if allow_off:
-            sample_levels(lights,ids,level_cache,utc_now())
+            sample_levels_guarded(lights,ids,level_cache,utc_now(),base)
 
     while not stop.exists():
         try:
@@ -561,7 +628,7 @@ def watcher(apply=False):
                         if apply and load_json(journal,[]):
                             recover(lights,journal,ids)
                         if apply and allow_off:
-                            sample_levels(lights,ids,level_cache,now)
+                            sample_levels_guarded(lights,ids,level_cache,now,base)
                         update_status(state,{"last_completion":records[-1] if records else None})
                         last_status=time.monotonic()
                     last_state=state
