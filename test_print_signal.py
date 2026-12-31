@@ -63,6 +63,8 @@ class DetectionTests(unittest.TestCase):
         self.assertGreater(sig.color_xy("00FF00")[1], .58)
         x,y=sig.color_xy("000000")
         self.assertTrue(.30 < x < .33 and .31 < y < .35)
+        self.assertAlmostEqual(sig.color_xy("FFFFFF")[0],sig.color_xy("000000")[0],places=6)
+        self.assertLess(sig.color_xy("A4DBE8")[0], .25)
 
     def test_task_mapping_preferred_and_resets(self):
         ams={"tray_now":"2","ams":[{"id":"0","tray":[{"id":"2","tray_color":"00FF00FF"}]},{"id":"1","tray":[{"id":"3","tray_color":"AABBCCFF"},{"id":"0","tray_color":"FFFFFFFF"}]}]}

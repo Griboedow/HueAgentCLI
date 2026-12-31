@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import colorsys
 import datetime as dt
 import json
 import math
@@ -214,7 +215,13 @@ def matches(actual: dict, expected: dict):
 
 def color_xy(hex_color):
     """Pastel sRGB â†’ CIE xy. White mix deliberately reduces saturation."""
-    rgb = [(int(hex_color[i:i+2],16)/255 * 0.95 + 0.05) for i in (0,2,4)]
+    source = [int(hex_color[i:i+2],16)/255 for i in (0,2,4)]
+    h,s,v = colorsys.rgb_to_hsv(*source)
+    # Match the hue of pastel filaments but give the light a visible tint.
+    # Neutral white/gray (or black) stay neutral, never acquire invented hues.
+    if s >= .10 and v >= .10:
+        source = colorsys.hsv_to_rgb(h,s + (1-s)*.45,v)
+    rgb = [v * .95 + .05 for v in source]
     linear = [v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4 for v in rgb]
     r,g,b = linear
     X = .4124564*r + .3575761*g + .1804375*b
@@ -394,7 +401,7 @@ def recover(lights, journal: Path, allowed_ids, *, sleeper=time.sleep, outcome=N
                 # Readback must confirm on/off, dimming and active color mode.
                 if matches(restored,entry["before"]) or (off_unknown and visible_off_matches(restored,entry["before"])):
                     result["hidden_level_unverified" if off_unknown else "verified"]+=1
-                elif ((restored==expected if "expected_observed" in entry else matches(restored,expected))
+                elif ((restored==expected if "expected_observed" in entry else matches(restored,expected)) or (prior is not None and restored==prior)
                       or (off_unknown and entry.get("off_intermediate") and visible_off_matches(restored,entry["off_intermediate"]))):
                     pending.append(entry)
                 else:
