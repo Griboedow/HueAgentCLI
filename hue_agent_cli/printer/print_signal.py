@@ -635,6 +635,14 @@ def signal(lights, ids, completion: Completion, journal: Path,
         marker_remove(base,PRIORITY_REQUEST,token)
 
 
+class PreflightError(hue.HueError):
+    """Only fixed codes may enter completion history."""
+
+    def __init__(self, code):
+        self.code=code if code in ("preflight_transport","preflight_read","preflight_state") else "signal_other"
+        super().__init__(self.code)
+
+
 def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allow_off, level_cache,
                    *, start_age=5,total_age=12,handoff_receipt=None):
     # No late replay: actual FINISH must have been observed moments ago.
@@ -646,9 +654,27 @@ def _signal_locked(lights, ids, completion, journal, clock, sleeper, allow, allo
     # Preflight every payload and restorable state before ANY write. A lamp
     # reporting zero/below-minimum remembered level cannot be restored exactly.
     originals=[]
+    retried=False
     for i,rid in enumerate(ids):
-        r=lights.get(rid)
-        before=snapshot(r)
+        while True:
+            try:
+                r=lights.get(rid)
+                break
+            except hue.HueTransportError:
+                # One interrupted GET per cue, before any journal entry or PUT.
+                if retried:
+                    raise PreflightError("preflight_transport") from None
+                retried=True
+                sleeper(.2)
+                now=clock()
+                if (now-completion.observed_at).total_seconds()>start_age or not allow(now,guard=QUIET_GUARD_SEC):
+                    return "suppressed"
+            except (hue.HueError,OSError,EOFError):
+                raise PreflightError("preflight_read") from None
+        try:
+            before=snapshot(r)
+        except hue.HueError:
+            raise PreflightError("preflight_state") from None
         try:
             wave_payload(r,before,i,completion.colors,allow_off=allow_off)
         except hue.HueError:
@@ -837,9 +863,14 @@ def watcher(apply=False):
                         result="observed"
                         if apply:
                             try:
-                                result=signal(lights,ids,completion,journal,allow_off=allow_off,level_cache=level_cache)
+                                result=signal(lights,ids,completion,journal,clock=utc_now,sleeper=time.sleep,
+                                              allow_off=allow_off,level_cache=level_cache)
+                            except PreflightError as exc:
+                                result="signal_error"
+                                records[-1]["error_code"]=exc.code
                             except (hue.HueError,OSError,EOFError):
                                 result="signal_error"
+                                records[-1]["error_code"]="signal_other"
                             records[-1]["result"]=result
                             atomic_json(history,records)
                         update_status(state,{"last_completion":records[-1]})

@@ -1,6 +1,8 @@
 import copy
 import datetime as dt
+import json
 import pathlib
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -146,6 +148,145 @@ class DetectionTests(unittest.TestCase):
         self.assertIsNone(sub._take())
         sub.buffer+=b"\x01\x00"
         self.assertEqual(sub._take(),(0x90,b"\x00\x01\x00"))
+
+
+class WatcherEntryTests(unittest.TestCase):
+    """Run the scheduled wrapper with a temporary state directory and fake transports."""
+
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base=pathlib.Path(tmp.name)
+        self.fake=FakeLights()
+        self.now=T
+        self.failures=0
+        self.reads=0
+
+    def request(self,method,path,body=None):
+        rid=path.rsplit("/",1)[1]
+        self.assertIn(rid,IDS)
+        if method=="GET":
+            self.reads+=1
+            if self.failures:
+                self.failures-=1
+                raise ConnectionResetError("sensitive transport details")
+            return {"data":[self.fake.get(rid)]}
+        self.assertEqual(method,"PUT")
+        self.fake.set(rid,body)
+        return {"data":[]}
+
+    def run_watch(self, sleeper=lambda _:None):
+        root=pathlib.Path(__file__).resolve().parents[1]
+        stop=self.base/"print-signal-stop"
+        stop.unlink(missing_ok=True)
+        ams={"tray_now":"5","ams":[{"id":"1","tray":[{"id":"1","tray_color":"4080C0FF"}]}]}
+        def reports(*,heartbeat):
+            yield report("FINISH")
+            yield report("RUNNING",layer_num=2,ams=ams)
+            yield report("FINISH",print_error=0)
+            yield report("FINISH")
+            stop.touch()
+
+        with (patch.object(sig,"private_dir",return_value=self.base),
+              patch.object(sig,"config",return_value=(object(),IDS)),
+              patch.object(sig,"WatchLock"),
+              patch.object(sig,"ReportSubscriber") as subscriber,
+              patch.object(hue,"load_config",return_value=hue.Config("mock","mock","mock")),
+              patch.object(hue,"BridgeConnection") as bridge,
+              patch.object(sig,"utc_now",side_effect=lambda:self.now),
+              patch.object(sig.time,"sleep",side_effect=sleeper),
+              patch.object(sys,"argv",["print_signal.py","--apply"])):
+            subscriber.return_value.__enter__.return_value.reports.side_effect=reports
+            conn=bridge.return_value
+            def handle(method,path,body,headers):
+                response=self.request(method,path,json.loads(body) if body else None)
+                conn.getresponse.return_value.status=200
+                conn.getresponse.return_value.read.return_value=json.dumps(response).encode()
+            conn.request.side_effect=handle
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(root/"print_signal.py"),run_name="__main__")
+            self.assertEqual(result.exception.code,0)
+        history=sig.load_json(self.base/"print-signal-history.json",[])
+        self.assertEqual(len(history),1)
+        self.assertEqual(history[0]["known_color_count"],1)
+        return history[0]
+
+    def test_one_reset_then_single_color_restored_and_no_replay(self):
+        self.failures=1
+        before=[sig.snapshot(self.fake.get(i)) for i in IDS]
+        self.assertEqual(self.run_watch()["result"],"signaled")
+        self.assertEqual([sig.snapshot(self.fake.get(i)) for i in IDS],before)
+        self.assertEqual([i for i,_ in self.fake.writes[:8]],[i for i in IDS for _ in range(2)])
+        self.assertEqual(len({str(p["color"]) for _,p in self.fake.writes[:8]}),1)
+        self.assertEqual(sig.load_json(self.base/sig.PRINT_JOURNAL,None),[])
+        count=len(self.fake.writes)
+        self.run_watch()
+        self.assertEqual(len(self.fake.writes),count)
+
+    def test_persistent_failure_is_bounded_and_redacted(self):
+        self.failures=3
+        record=self.run_watch()
+        self.assertEqual(record["result"],"signal_error")
+        self.assertEqual(record["error_code"],"preflight_transport")
+        self.assertNotIn("sensitive",str(record))
+        self.assertEqual(self.reads,2)
+        self.run_watch()
+        self.assertEqual(self.reads,2)
+        self.assertFalse(self.fake.writes)
+
+    def test_reset_cannot_extend_window(self):
+        self.failures=1
+        self.now=T.replace(hour=21,minute=59,second=29,microsecond=900000)
+        def advance(seconds):
+            self.now+=dt.timedelta(seconds=seconds)
+        self.assertEqual(self.run_watch(advance)["result"],"suppressed")
+        self.assertEqual(self.reads,1)
+        self.assertFalse(self.fake.writes)
+
+    def test_external_effect_is_never_retried(self):
+        self.fake.items[IDS[0]]["effects"]["status"]="candle"
+        self.assertEqual(self.run_watch()["error_code"],"preflight_state")
+        self.assertEqual(self.reads,1)
+        self.assertFalse(self.fake.writes)
+
+    def test_lost_put_ack_restores_without_repeating_accent(self):
+        original=self.request
+        def lose_ack(method,path,body):
+            reply=original(method,path,body)
+            if method=="PUT" and len(self.fake.writes)==1:
+                raise ConnectionResetError()
+            return reply
+        self.request=lose_ack
+        before=sig.snapshot(self.fake.get(IDS[0]))
+        self.assertEqual(self.run_watch()["result"],"signal_error")
+        self.assertEqual(sum(p["on"]["on"] for _,p in self.fake.writes),1)
+        self.assertEqual(sig.snapshot(self.fake.get(IDS[0])),before)
+
+    def test_prague_boundaries(self):
+        for hour,minute,second in [(7,59,59),(21,59,30),(22,0,0)]:
+            with self.subTest(hour=hour):
+                self.now=T.replace(hour=hour,minute=minute,second=second)
+                self.assertEqual(self.run_watch()["result"],"suppressed")
+                self.assertFalse(self.reads)
+                (self.base/"print-signal-history.json").unlink()
+        self.now=T.replace(hour=8)
+        self.assertEqual(self.run_watch()["result"],"signaled")
+
+    def test_priority_and_manual_override(self):
+        sig.atomic_json(self.base/sig.HOLIDAY_JOURNAL,[{"ambient":True}])
+        sig.atomic_json(self.base/sig.AMBIENT_SESSION,{"token":"test","expiry":T.timestamp()+40})
+        def checkpoint(_):
+            request=sig.marker(self.base,sig.PRIORITY_REQUEST)
+            if request and not sig.marker(self.base,sig.PRIORITY_YIELD):
+                sig.atomic_json(self.base/sig.PRIORITY_YIELD,request)
+            if len(self.fake.writes)==1:
+                self.fake.items[IDS[0]]["dimming"]["brightness"]=77
+        self.assertEqual(self.run_watch(checkpoint)["result"],"external_change_preserved")
+        self.assertEqual(self.fake.items[IDS[0]]["dimming"]["brightness"],77)
+        self.assertEqual(sum(i==IDS[0] for i,_ in self.fake.writes),1)
+        self.assertFalse(sig.marker(self.base,sig.PRIORITY_REQUEST))
+        self.assertTrue(sig.marker(self.base,sig.PRIORITY_RESULT))
+        self.assertTrue(sig.holiday_pending(self.base))
 
 
 class SignalTests(unittest.TestCase):

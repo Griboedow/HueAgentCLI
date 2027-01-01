@@ -29,6 +29,10 @@ class HueError(Exception):
     pass
 
 
+class HueTransportError(HueError):
+    """Interrupted transport. A write may already have reached the bridge."""
+
+
 def private_ip(value: str) -> str:
     """Only LAN addresses; no external hostnames, URL paths or embedded credentials."""
     try:
@@ -192,6 +196,8 @@ class Client:
                 return json.loads(raw)
             except (ValueError, UnicodeError):
                 raise HueError("Bridge did not return valid JSON.") from None
+        except (ConnectionError, TimeoutError, http.client.IncompleteRead):
+            raise HueTransportError("Local bridge connection interrupted.") from None
         except (ssl.SSLError, OSError, http.client.HTTPException):
             # Do not echo raw exceptions/response bodies, which may contain secrets.
             raise HueError("Secure local connection failed. Check LAN address, bridge ID and firmware.") from None
